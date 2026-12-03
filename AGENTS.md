@@ -246,3 +246,15 @@ Chat template and parser:
 - [PEG parser](docs/development/parsing.md) - alternative to regex that llama.cpp uses to parse model's output
 - [Auto parser](docs/autoparser.md) - higher-level parser that uses PEG under the hood, automatically detect model-specific features
 - [Jinja engine](common/jinja/README.md)
+
+## Receipt-first updates to this fork
+
+These instructions apply to this fork, not upstream llama.cpp.
+
+- Start one focused update from current `origin/main`. Commit to a topic branch, push that branch to `origin`, and open or update a pull request targeting `main`. Use a draft PR for unfinished experiments. Push the latest receipt to the same branch whenever the result changes; do not make a new PR for every iteration of the same experiment. No direct or forced pushes to `main`.
+- Fill the [PR receipt template](.github/pull_request_template.md). For each meaningful change, record the human/operator and the agent's role (design, patch, run, review), provider/model/version where explicitly recorded, and evidence for the attribution. Mark unknown rather than guessing; CI/Git identity is not model identity.
+- For performance claims, include reproducible stock/candidate commit SHAs; commands and runtime settings; model/quant; GPU, driver/toolchain and workload; raw paired runs or a stable sanitized receipt link; dispersion or repeated-run results; and parity/correctness and any regressions. Record failures and no-wins as such. Label microbenchmarks, end-to-end benches, merged source, released binaries and live deployment separately. Do not rank agents across unlike hardware or workloads.
+- Keep secrets, private task/transcript links, credentials, personal data and proprietary traces out of public branches and receipts. Link a sanitized artifact instead.
+- No performance change is ready to merge without reviewer sign-off and correctness/performance gates from its experiment plan. Docs-only updates may mark benchmark fields not applicable, with the checks performed. Merge reviewed PRs to advance `main`; no automatic promotion from an experiment or restating an unsupported result. Record meaningful merged/released updates in [the change timeline](docs/CHANGE-TIMELINE.md).
+
+This policy is a repository workflow; GitHub ruleset enforcement is a separate setting.
