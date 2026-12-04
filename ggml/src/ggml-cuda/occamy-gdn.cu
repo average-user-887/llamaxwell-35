@@ -60,7 +60,8 @@ struct Params {
 };
 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + __expf(-x)); }
-// Q4-O1: phase-C output gate. G=0 silu(z) (Qwen3.6, default, unchanged code), G=1 sigmoid(z) (Qwen4 build_norm_gated).
+// Q4-O1: window mode. G=0 Qwen3.6 (unchanged code): xn = rmsnorm(h)*attn_norm, gate silu(z), out = h + ssm_out.
+// G=1 Qwen4: input h is the HC-mixed stream (no attn_norm), gate sigmoid(z), out = ssm_out (HC combine stays separate).
 template <int G> __device__ __forceinline__ float gate_act(float x) { if constexpr (G == 1) { return 1.0f / (1.0f + __expf(-x)); } else { return silu(x); } }
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -198,7 +199,7 @@ __global__ void __launch_bounds__(NT, RP ? 3 : 2) gdn_fused(Params P) {
 #pragma unroll
         for (int i = 0; i < NW; ++i) tot += red[i];
         const float sc = rsqrtf(tot / H + P.eps_attn);
-        for (int i = threadIdx.x; i < H; i += NT) xs[(i >> 6) * CH + (i & 63)] *= sc * __ldg(L.attn_norm + i);
+        if constexpr (G == 0) { for (int i = threadIdx.x; i < H; i += NT) xs[(i >> 6) * CH + (i & 63)] *= sc * __ldg(L.attn_norm + i); }   // G=1: input already normed (HC mix)
         __syncthreads();
         block_sums(xs, sums, H);
         const float * xc = xs + lane * CH; const float2 sx = sums[lane];
@@ -400,7 +401,7 @@ __global__ void __launch_bounds__(NT, RP ? 3 : 2) gdn_fused(Params P) {
                 float acc = dot2v(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], xs + lane * CH, sums[lane]) +
                             dot2v(a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], xs + (lane + 32) * CH, sums[lane + 32]);
                 acc = warp_sum(acc);
-                if (lane == 0) P.out[r] = P.h[r] + acc;
+                if (lane == 0) P.out[r] = G == 0 ? P.h[r] + acc : acc;
 #pragma unroll
                 for (int j = 0; j < 18; ++j) a[j] = b[j];
             }
@@ -428,7 +429,7 @@ __global__ void __launch_bounds__(NT, RP ? 3 : 2) gdn_fused(Params P) {
             }
             float acc = dot2w(stg + lane * 9, xs + lane * CH, sums[lane]) + dot2w(stg + (lane + 32) * 9, xs + (lane + 32) * CH, sums[lane + 32]);
             acc = warp_sum(acc);
-            if (lane == 0) P.out[r] = P.h[r] + acc;
+            if (lane == 0) P.out[r] = G == 0 ? P.h[r] + acc : acc;
             __syncwarp();
         }
         }
@@ -502,7 +503,7 @@ __global__ void __launch_bounds__(NT, 3) gdn_fused2(const Params2 PP) {
 #pragma unroll
             for (int i = 0; i < NW; ++i) tot += red[i];
             const float sc = rsqrtf(tot / H + PP.p[k].eps_attn);
-            for (int i = threadIdx.x; i < H; i += NT) xk[(i >> 6) * CH + (i & 63)] *= sc * __ldg(L.attn_norm + i);
+            if constexpr (G == 0) { for (int i = threadIdx.x; i < H; i += NT) xk[(i >> 6) * CH + (i & 63)] *= sc * __ldg(L.attn_norm + i); }
             __syncthreads();
             block_sums(xk, sums + 32 * k, H);
         }
@@ -693,7 +694,7 @@ __global__ void __launch_bounds__(NT, 3) gdn_fused2(const Params2 PP) {
                 float acc1 = pa[ri * 64 + 32] + v1;
                 acc0 = warp_sum(acc0);
                 acc1 = warp_sum(acc1);
-                if (lane == 0) { PP.p[0].out[r] = PP.p[0].h[r] + acc0; PP.p[1].out[r] = PP.p[1].h[r] + acc1; }
+                if (lane == 0) { PP.p[0].out[r] = G == 0 ? PP.p[0].h[r] + acc0 : acc0; PP.p[1].out[r] = G == 0 ? PP.p[1].h[r] + acc1 : acc1; }
             }
         }
     }
