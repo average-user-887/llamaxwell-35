@@ -4,6 +4,7 @@
 
 #include "ggml-cuda/occamy-fused.cuh"
 #include "ggml-cuda/occamy-gdn.cuh"
+#include "ggml-cuda/occamy-hcup.cuh"
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -5219,10 +5220,36 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_tensor * sf2_grp[3] = {nullptr, nullptr, nullptr};
             int           sf2_last = -1;
             const bool op_prof = ggml_cuda_op_prof::on() && !use_cuda_graph && stream_ctx.concurrent_events.empty();
+            const bool hcup_on = ggml_cuda_occamy_hcup_enabled() && stream_ctx.concurrent_events.empty();
             if (op_prof) { g_ggml_cuda_op_prof.begin(); }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
                 if (op_prof) { g_ggml_cuda_op_prof.mark(cuda_ctx->stream(), node); }
+                // GGML_CUDA_OCCAMY_HC_UP_FUSE=1: MUL_MAT(Q8_0 hc_*_up, F32 lo) -> [reshape] -> DSV4_HC_PRE(gated) at batch 1
+                if (hcup_on && sf1_last < 0 && sf2_last < 0 && node->op == GGML_OP_MUL_MAT &&
+                    !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, i) == 1) {
+                    int jp = -1;
+                    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 4; ++j) {
+                        ggml_tensor * nj = cgraph->nodes[j];
+                        if (nj->op == GGML_OP_DSV4_HC_PRE) {
+                            const ggml_tensor * g = nj->src[1];
+                            if (g && (g == node || (g->view_src == node && !(g->flags & GGML_TENSOR_FLAG_OUTPUT)))) {
+                                jp = j;
+                            }
+                            break;
+                        }
+                        if (nj->op != GGML_OP_RESHAPE && nj->op != GGML_OP_VIEW && nj->op != GGML_OP_NONE) {
+                            break;
+                        }
+                    }
+                    if (jp > 0 && ggml_cuda_occamy_hcup_supported(node, cgraph->nodes[jp])) {
+                        ggml_cuda_occamy_hcup(*cuda_ctx, node, cgraph->nodes[jp]);
+                        cuda_ctx->q8r_invalidate_if_overlaps(node);
+                        cuda_ctx->q8r_invalidate_if_overlaps(cgraph->nodes[jp]);
+                        i = jp;
+                        continue;
+                    }
+                }
                 if (is_concurrent_event_active) {
                     GGML_ASSERT(concurrent_event);
 
