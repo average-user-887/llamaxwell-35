@@ -4945,6 +4945,64 @@ static int occamy_sf1_plan(const ggml_cgraph * g, const int i, ggml_tensor ** gr
     return last;
 }
 
+// GGML_CUDA_OP_PROF=1 (diagnostic, default off, eager graphs only): event at the top of every node-loop
+// iteration on stream 0; the gap to the next event is charged to that iteration's node (fused followers
+// included). Prefill graphs (max mul_mat src1 ne1 >= 64) accumulate; the table prints when a decode graph follows.
+struct ggml_cuda_op_prof {
+    std::vector<cudaEvent_t> ev;
+    std::vector<const ggml_tensor *> nodes;
+    std::map<std::string, std::pair<double, int>> acc;
+    double wall = 0.0; int graphs = 0; int64_t toks = 0;
+    static bool on() { static const bool v = getenv("GGML_CUDA_OP_PROF") && atoi(getenv("GGML_CUDA_OP_PROF")); return v; }
+    void begin() { nodes.clear(); }
+    void mark(cudaStream_t s, const ggml_tensor * n) {
+        if (nodes.size() >= ev.size()) { cudaEvent_t e; CUDA_CHECK(cudaEventCreate(&e)); ev.push_back(e); }
+        CUDA_CHECK(cudaEventRecord(ev[nodes.size()], s)); nodes.push_back(n);
+    }
+    static std::string key(const ggml_tensor * n) {
+        std::string nm = n->name; size_t d = nm.rfind('-');
+        if (d != std::string::npos && d + 1 < nm.size() && nm.find_first_not_of("0123456789", d + 1) == std::string::npos) nm = nm.substr(0, d);
+        char b[256];
+        if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && n->src[0] && n->src[1]) {
+            snprintf(b, sizeof(b), "%s %s %s[%lld,%lld] x[%lld,%lld,%lld]%s", ggml_op_desc(n), nm.c_str(), ggml_type_name(n->src[0]->type),
+                (long long) n->src[0]->ne[0], (long long) n->src[0]->ne[1], (long long) n->src[1]->ne[0], (long long) n->src[1]->ne[1],
+                (long long) n->src[1]->ne[2], ggml_is_contiguous(n->src[1]) ? "" : " nc");
+        } else {
+            snprintf(b, sizeof(b), "%s %s [%lld,%lld,%lld,%lld]%s", ggml_op_desc(n), nm.c_str(), (long long) n->ne[0], (long long) n->ne[1],
+                (long long) n->ne[2], (long long) n->ne[3], ggml_is_contiguous(n) ? "" : " nc");
+        }
+        return b;
+    }
+    void end(cudaStream_t s, ggml_cgraph * g) {
+        if (nodes.empty()) return;
+        mark(s, nullptr); CUDA_CHECK(cudaEventSynchronize(ev[nodes.size() - 1]));
+        int64_t t = 0;
+        for (int i = 0; i < g->n_nodes; ++i) { const ggml_tensor * n = g->nodes[i];
+            if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && n->src[1]) t = std::max<int64_t>(t, n->src[1]->ne[1] * (n->op == GGML_OP_MUL_MAT_ID ? 1 : n->src[1]->ne[2])); }
+        if (t < 64) { if (graphs > 0) report(); return; }
+        float ms = 0.0f;
+        for (size_t k = 0; k + 1 < nodes.size(); ++k) {
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev[k], ev[k + 1]));
+            auto & a = acc[key(nodes[k])]; a.first += ms; a.second++;
+        }
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev[0], ev[nodes.size() - 1])); wall += ms; graphs++; toks += t;
+    }
+    void report() {
+        std::vector<std::pair<std::string, std::pair<double, int>>> v(acc.begin(), acc.end());
+        std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
+        std::map<std::string, double> byop;
+        for (auto & e : v) byop[e.first.substr(0, e.first.find(' '))] += e.second.first;
+        fprintf(stderr, "op_prof: prefill graphs=%d max_ntok_sum=%lld gpu_ms=%.1f\n", graphs, (long long) toks, wall);
+        std::vector<std::pair<std::string, double>> o(byop.begin(), byop.end());
+        std::sort(o.begin(), o.end(), [](const auto & a, const auto & b) { return a.second > b.second; });
+        for (auto & e : o) if (e.second > 0.002 * wall) fprintf(stderr, "op_prof: OP %-22s %8.1f ms %5.1f%%\n", e.first.c_str(), e.second, 100.0 * e.second / wall);
+        for (size_t k = 0; k < v.size() && k < 45; ++k)
+            fprintf(stderr, "op_prof: %8.1f ms %5.1f%% n=%-5d %s\n", v[k].second.first, 100.0 * v[k].second.first / wall, v[k].second.second, v[k].first.c_str());
+        acc.clear(); wall = 0.0; graphs = 0; toks = 0;
+    }
+};
+static ggml_cuda_op_prof g_ggml_cuda_op_prof;
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -5051,8 +5109,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             const bool sf2_on = (ggml_cuda_occamy_smallfuse() & 2) && stream_ctx.concurrent_events.empty();
             ggml_tensor * sf2_grp[3] = {nullptr, nullptr, nullptr};
             int           sf2_last = -1;
+            const bool op_prof = ggml_cuda_op_prof::on() && !use_cuda_graph && stream_ctx.concurrent_events.empty();
+            if (op_prof) { g_ggml_cuda_op_prof.begin(); }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                if (op_prof) { g_ggml_cuda_op_prof.mark(cuda_ctx->stream(), node); }
                 if (is_concurrent_event_active) {
                     GGML_ASSERT(concurrent_event);
 
@@ -5212,6 +5273,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(node);
                }
             }
+            if (op_prof) { g_ggml_cuda_op_prof.end(cuda_ctx->stream(), cgraph); }
         }
 
 #ifdef USE_CUDA_GRAPH
