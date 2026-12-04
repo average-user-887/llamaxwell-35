@@ -45,6 +45,7 @@ struct llama_cparams {
     bool fused_lid;          // use fused lightning indexer
     bool auto_flid;
     bool fused_dsv4_hc_pre;
+    bool fused_top_k_mask;   // fused QSA top-k mask (default off, env LLAMA_QSA_TOP_K_MASK=1)
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;
     bool auto_fhc;

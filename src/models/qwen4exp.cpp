@@ -875,6 +875,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
+    // fused QSA mask (port of upstream ggml_top_k_mask): off by default, opt in with cparams.fused_top_k_mask
+    // (env LLAMA_QSA_TOP_K_MASK=1); keeps the cells of the live picked pools and the tail, -inf elsewhere
+    if (cparams.fused_top_k_mask) {
+        GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+        // unlike upstream (an all-zero keep row), use the kq_mask rows as the mask so the result equals the unfused
+        // path's set_rows + add(kq_mask) exactly, in the kq_mask layout the attention expects
+        GGML_ASSERT(kq_mask->ne[0] == inp_kpool->n_kv && kq_mask->ne[1]*kq_mask->ne[2]*kq_mask->ne[3] == n_tokens);
+        GGML_ASSERT(ggml_is_contiguous(kq_mask));
+        ggml_tensor * mask2 = ggml_reshape_2d(ctx0, kq_mask, kq_mask->ne[0], n_tokens);
+        ggml_tensor * sel   = ggml_top_k_mask(ctx0, mask2, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+        sel = ggml_reshape_4d(ctx0, sel, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3]);
+        cb(sel, "indexer_sel", il);
+        return sel;
+    }
+
     // the top blocks, then the incomplete tail with n_kv for missing cells
     ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
             ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
