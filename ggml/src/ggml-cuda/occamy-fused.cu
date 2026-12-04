@@ -843,6 +843,8 @@ bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const gg
     const bool hc = first->op == GGML_OP_MUL_MAT && ggml_cuda_occamy_moe_hc_enabled() &&
                     first->src[1] && first->src[1]->op == GGML_OP_DSV4_HC_PRE && is_f32_mat(first->src[0], H, NE);
     if (!hc && first->op != GGML_OP_RMS_NORM) { return false; }
+    static const char * hc_router = getenv("GGML_CUDA_OCCAMY_MOE_HC_ONLY_ROUTER");
+    if (hc && hc_router && strcmp(first->name, hc_router) != 0) { return false; }
     const ggml_tensor * h = first->src[hc ? 1 : 0];
     const int64_t nt = ggml_nrows(h);
     if (h->type != GGML_TYPE_F32 || h->ne[0] != H || !(nt == 1 || (!hc && nt == 2 && ggml_cuda_occamy_n2split())) ||
