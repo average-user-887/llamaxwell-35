@@ -3954,8 +3954,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    // native-occamy: whole qwen35moe MoE block (rms_norm .. residual add) as one fused decode kernel
-    if (node->op == GGML_OP_RMS_NORM && ggml_cuda_occamy_enabled() && cuda_ctx->stream_context().concurrent_events.empty()) {
+    // Occamy MoE decode: RMS_NORM to residual ADD, or router to HC_POST input.
+    if ((node->op == GGML_OP_RMS_NORM || (node->op == GGML_OP_MUL_MAT && ggml_cuda_occamy_moe_hc_enabled())) &&
+            ggml_cuda_occamy_enabled() && cuda_ctx->stream_context().concurrent_events.empty()) {
         ggml_cuda_occamy_moe_match m;
         if (ggml_cuda_occamy_moe_match_window(*cuda_ctx, cgraph, i, m)) {
             if (m.nt == 2) {   // D1b N2SPLIT: MoE is per-token independent; one fused launch per row
@@ -3984,13 +3985,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 cuda_ctx->q8r_pend  = false;
                 CUDA_CHECK(cudaMemcpyAsync(b.data(), m.out->data, n * sizeof(float), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
                 CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
-                double ma = 0, mr = 0, mb = 0;
+                double ma = 0, mb = 0;
+                int64_t nonfinite = 0;
                 for (int64_t k = 0; k < n; ++k) {
+                    if (!std::isfinite(a[k]) || !std::isfinite(b[k])) { ++nonfinite; continue; }
                     ma = std::max(ma, (double) fabsf(a[k] - b[k]));
                     mb = std::max(mb, (double) fabsf(b[k]));
                 }
-                mr = mb > 0 ? ma / mb : 0;
-                fprintf(stderr, "occamy-fused CHECK %s: max_abs %.3e max|ref| %.3e rel %.3e\n", m.out->name, ma, mb, mr);
+                const double mr = mb > 0 ? ma / mb : ma > 0 ? INFINITY : 0;
+                fprintf(stderr, "occamy-fused CHECK %s: max_abs %.3e max|ref| %.3e rel %.3e nonfinite %lld/%lld\n",
+                        m.out->name, ma, mb, mr, (long long) nonfinite, (long long) n);
                 return m.n_nodes - 1;
             }
             ggml_cuda_occamy_moe_launch(*cuda_ctx, m, nullptr);

@@ -3,14 +3,15 @@
 // Env-gated: GGML_CUDA_OCCAMY_FUSED=1 (default off). n_tokens == 1 only; any mismatch falls back to the normal path.
 //   GGML_CUDA_OCCAMY_3L=1     use the 3-launch variant (no grid barrier) instead of the persistent single launch
 //   GGML_CUDA_OCCAMY_DEBUG=1  log the first fused window and the first reason a candidate window was rejected
+//   GGML_CUDA_OCCAMY_MOE_HC=1 enables the HC pre-mixed input and HC_POST consumer pattern
 //   GGML_CUDA_OCCAMY_CHECK=N  on the first N fused windows also run the unfused path and print max abs/rel diff
 //   GGML_CUDA_MOE_V3=1        WP4 occupancy rework (512-thr blocks, 32 warps/SM), bit-identical target to moe_v2<0, 61>
 //   GGML_CUDA_MOE_V3_CHECK=N  with MOE_V3: first N launches also run the moe_v2 dispatch and print the bitwise-diff count
 #include "common.cuh"
 
 struct ggml_cuda_occamy_moe_match {
-    int n_nodes = 0;                 // window length (first = RMS_NORM, last = residual ADD)
-    const ggml_tensor * h = nullptr; // residual stream input [2048]
+    int n_nodes = 0;
+    const ggml_tensor * h = nullptr; // input [2048], already mixed for HC
     const ggml_tensor * norm_w = nullptr;
     float eps = 1e-6f;
     const ggml_tensor * gate_inp = nullptr, * gate_inp_sh = nullptr;
@@ -22,6 +23,7 @@ struct ggml_cuda_occamy_moe_match {
 };
 
 bool ggml_cuda_occamy_enabled();
+bool ggml_cuda_occamy_moe_hc_enabled();
 int  ggml_cuda_occamy_check_budget();   // remaining CHECK windows (decrements)
 bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, ggml_cuda_occamy_moe_match & m);
 void ggml_cuda_occamy_moe_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_moe_match & m, float * out_override, int row = 0);

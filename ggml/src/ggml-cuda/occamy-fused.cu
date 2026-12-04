@@ -140,6 +140,19 @@ __device__ __forceinline__ void load_norm(float * xs, float2 * sums, const float
     }
     __syncthreads();
 }
+template <int THREADS>
+__device__ __forceinline__ void load_hc(float * xs, float2 * sums, const float * h) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int i = threadIdx.x; i < H; i += THREADS) {
+        xs[(i >> 6) * CH + (i & 63)] = h[i];
+    }
+    __syncthreads();
+    for (int b = warp; b < H / 32; b += THREADS / 32) {
+        float s = wsum(xs[(b >> 1) * CH + (b & 1) * 32 + lane]);
+        if (lane == 0) ((float *)sums)[b] = s;
+    }
+    __syncthreads();
+}
 __device__ __forceinline__ void ldA(const Layer & L, int t, int lane, float4 * w) {
     const int row = t >> 2, q = t & 3;
     const float4 * p = (const float4 *)((row < NE ? L.gate_inp + (size_t)row * H : L.gate_inp_sh) + q * QK);
@@ -225,7 +238,8 @@ __global__ void __launch_bounds__(NT, 2) moe_v2(Params P) {
         float4 cw[4], nw[4];
         int t = gw;
         if (t < NTA) ldA(L, t, lane, cw);
-        load_norm(xs, sums, P.h, P.norm, red, P.eps);
+        if (P.norm) { load_norm(xs, sums, P.h, P.norm, red, P.eps); }
+        else        { load_hc<NT>(xs, sums, P.h); }
         for (; t < NTA; t += W) {
             const int tn = t + W;
             if (tn < NTA) ldA(L, tn, lane, nw);
@@ -249,7 +263,10 @@ __global__ void __launch_bounds__(NT, 2) moe_v2(Params P) {
         bool have = false;
         const uint8_t * g, * u;
         if (gw < FFS) { rowB(L, sel, gw, g, u); ldB(g, u, lane, cv); have = true; }
-        if (PHASE == 2) load_norm(xs, sums, P.h, P.norm, red, P.eps);
+        if (PHASE == 2) {
+            if (P.norm) { load_norm(xs, sums, P.h, P.norm, red, P.eps); }
+            else        { load_hc<NT>(xs, sums, P.h); }
+        }
         if (warp == 0) route(s, lane, sel, selw);
         __syncthreads();
         const float * xc = xs + lane * CH; const float2 sx = sums[lane];
@@ -498,7 +515,8 @@ __global__ void __launch_bounds__(NT3, 2) moe_v3(Params P) {
         float4 cw[4];
         int t = gw;
         if (t < NTA) ldA(L, t, lane, cw);
-        load_norm3(xs, sums, P.h, P.norm, red, P.eps);
+        if (P.norm) { load_norm3(xs, sums, P.h, P.norm, red, P.eps); }
+        else        { load_hc<NT3>(xs, sums, P.h); }
         for (; t < NTA; t += W) {
             const int row = t >> 2, q = t & 3;
             float a = 0.f;
@@ -704,6 +722,11 @@ bool ggml_cuda_occamy_enabled() {
     return on;
 }
 
+bool ggml_cuda_occamy_moe_hc_enabled() {
+    static const bool on = env_flag("GGML_CUDA_OCCAMY_MOE_HC");
+    return on;
+}
+
 int ggml_cuda_occamy_check_budget() {
     static int left = getenv("GGML_CUDA_OCCAMY_CHECK") ? atoi(getenv("GGML_CUDA_OCCAMY_CHECK")) : 0;
     if (left > 0) { return left--; }
@@ -726,37 +749,69 @@ static bool is_f32_mat(const ggml_tensor * t, int64_t ne0, int64_t ne1) {
            t->ne[3] == 1 && ggml_is_contiguous(t) && ((uintptr_t)t->data & 15) == 0;
 }
 
-bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, ggml_cuda_occamy_moe_match & m) {
-    const ggml_tensor * norm = cgraph->nodes[i];
-    if (norm->op != GGML_OP_RMS_NORM) { return false; }
-    const ggml_tensor * h = norm->src[0];
-    const int64_t nt = ggml_nrows(h);
-    if (h->type != GGML_TYPE_F32 || h->ne[0] != H || !(nt == 1 || (nt == 2 && ggml_cuda_occamy_n2split())) || !ggml_is_contiguous(h)) { return false; }
+static bool hc_routed_sum(const ggml_tensor * sum, const ggml_tensor * down, const ggml_tensor * softmax) {
+    const ggml_tensor * views[TOPK];
+    for (int e = TOPK - 1; e > 0; --e) {
+        if (!sum || sum->op != GGML_OP_ADD) { return false; }
+        views[e] = sum->src[1];
+        sum = sum->src[0];
+    }
+    views[0] = sum;
+    const ggml_tensor * weighted = sum ? sum->src[0] : nullptr;
+    if (!weighted || weighted->op != GGML_OP_MUL || weighted->src[0] != down ||
+            !ggml_are_same_shape(weighted, down) || !ggml_is_contiguous(weighted)) { return false; }
+    for (int e = 0; e < TOPK; ++e) {
+        const ggml_tensor * v = views[e];
+        if (!v || v->op != GGML_OP_VIEW || v->src[0] != weighted || v->view_src != weighted ||
+                v->type != GGML_TYPE_F32 || v->ne[0] != H || ggml_nrows(v) != 1 || !ggml_is_contiguous(v) ||
+                v->view_offs != (size_t) e * weighted->nb[1]) { return false; }
+    }
 
-    // window end: first ADD after i that takes h directly (the FFN residual add)
+    const ggml_tensor * ids = down->src[2];
+    const ggml_tensor * sort = ids->src[0];
+    if (ids->op != GGML_OP_VIEW || ids->view_src != sort || ids->view_offs != 0 || ids->nb[0] != sizeof(int32_t) ||
+            !sort || sort->op != GGML_OP_ARGSORT || sort->src[0] != softmax ||
+            ggml_get_op_params_i32(sort, 0) != GGML_SORT_ORDER_DESC) { return false; }
+    const ggml_tensor * div = strip_views(weighted->src[1]);
+    if (!div || div->op != GGML_OP_DIV || div->ne[0] != TOPK || ggml_nrows(div) != 1) { return false; }
+    const ggml_tensor * gather = strip_views(div->src[0]);
+    const ggml_tensor * clamp = div->src[1];
+    if (!gather || gather->op != GGML_OP_GET_ROWS || gather->src[1] != ids || strip_views(gather->src[0]) != softmax ||
+            !clamp || clamp->op != GGML_OP_CLAMP || ggml_get_op_params_f32(clamp, 0) != 6.103515625e-5f ||
+            ggml_get_op_params_f32(clamp, 1) != INFINITY) { return false; }
+    const ggml_tensor * weight_sum = clamp->src[0];
+    return weight_sum && weight_sum->op == GGML_OP_SUM_ROWS && weight_sum->src[0] == div->src[0];
+}
+
+bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, ggml_cuda_occamy_moe_match & m) {
+    const ggml_tensor * first = cgraph->nodes[i];
+    const bool hc = first->op == GGML_OP_MUL_MAT && ggml_cuda_occamy_moe_hc_enabled() &&
+                    first->src[1] && first->src[1]->op == GGML_OP_DSV4_HC_PRE && is_f32_mat(first->src[0], H, NE);
+    if (!hc && first->op != GGML_OP_RMS_NORM) { return false; }
+    const ggml_tensor * h = first->src[hc ? 1 : 0];
+    const int64_t nt = ggml_nrows(h);
+    if (h->type != GGML_TYPE_F32 || h->ne[0] != H || !(nt == 1 || (!hc && nt == 2 && ggml_cuda_occamy_n2split())) ||
+            !ggml_is_contiguous(h)) { return false; }
+
     int end = -1;
     const int lim = std::min(cgraph->n_nodes, i + 128);
-    for (int j = i + 1; j < lim; ++j) {
-        const ggml_tensor * t = cgraph->nodes[j];
-        if (t->op == GGML_OP_ADD && (t->src[0] == h || t->src[1] == h)) { end = j; break; }
-    }
-    // Q4-C5 GGML_CUDA_OCCAMY_MOE_HC=1 (default off): hyper-connection models (qwen4exp) have no residual ADD; the
-    // stream merge is DSV4_HC_POST. The window then ends at ffn_out = moe_out + shexp * sigmoid(gate) and the
-    // fused kernel adds a zero row instead of h.
-    static const bool hc_ok = env_flag("GGML_CUDA_OCCAMY_MOE_HC");
-    bool hc = false;
-    if (end < 0 && hc_ok) {
-        for (int j = i + 1; j < lim && end < 0; ++j) {
-            const ggml_tensor * t = cgraph->nodes[j];
-            if (t->op != GGML_OP_ADD) { continue; }
-            for (int k = 0; k < 2; ++k) {
-                const ggml_tensor * g = t->src[k];
-                if (g && g->op == GGML_OP_MUL && g->src[1] && g->src[1]->op == GGML_OP_UNARY &&
-                        ggml_get_unary_op(g->src[1]) == GGML_UNARY_OP_SIGMOID) { end = j; hc = true; break; }
+    if (hc) {
+        for (int j = i + 1; j < lim; ++j) {
+            const ggml_tensor * post = cgraph->nodes[j];
+            if (post->op != GGML_OP_DSV4_HC_POST) { continue; }
+            for (int k = i + 1; k < j; ++k) {
+                if (cgraph->nodes[k] == post->src[0] && cgraph->nodes[k]->op == GGML_OP_ADD &&
+                        ggml_node_get_use_count(cgraph, k) == 1) { end = k; break; }
             }
+            break;
+        }
+    } else {
+        for (int j = i + 1; j < lim; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (t->op == GGML_OP_ADD && (t->src[0] == h || t->src[1] == h)) { end = j; break; }
         }
     }
-    if (end < 0) { reject("no residual ADD within 128 nodes"); return false; }
+    if (end < 0) { reject(hc ? "no HC_POST consuming a final ADD" : "no residual ADD within 128 nodes"); return false; }
     const int n = end - i + 1;
     if (n < 20) { reject("window too short"); return false; }
 
@@ -767,9 +822,10 @@ bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const gg
     auto in_win = [&](const ggml_tensor * t) { return std::binary_search(win, win + n, t); };
 
     int c_mm = 0, c_mmid = 0, c_glu = 0, c_sm = 0, c_sort = 0, c_un = 0, c_div = 0, c_sum = 0, c_gr = 0, c_norm = 0;
-    const ggml_tensor * xn = nullptr;
+    const ggml_tensor * xn = hc ? h : nullptr;
     const ggml_tensor * router = nullptr, * shgate = nullptr, * sh_gate_mm = nullptr, * sh_up_mm = nullptr, * sh_down = nullptr;
     const ggml_tensor * glu_r = nullptr, * glu_s = nullptr, * down_id = nullptr;
+    const ggml_tensor * softmax = nullptr, * sigmoid = nullptr;
 
     for (int j = 0; j < n; ++j) {
         const ggml_tensor * t = cgraph->nodes[i + j];
@@ -810,7 +866,7 @@ bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const gg
             reject("external computed input inside window"); return false;
         }
     }
-    if (c_norm != 1 || c_mm != 5 || c_mmid != 3 || c_glu != 2 || c_sm != 1 || c_sort != 1 || c_un != 1 || c_div != 1 || c_sum != 1 || c_gr != 1) {
+    if (c_norm != (hc ? 0 : 1) || c_mm != 5 || c_mmid != 3 || c_glu != 2 || c_sm != 1 || c_sort != 1 || c_un != 1 || c_div != 1 || c_sum != 1 || c_gr != 1) {
         reject("op counts differ from the qwen35moe MoE block"); return false;
     }
     // every node except the last is consumed only inside the window
@@ -827,7 +883,7 @@ bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const gg
     // structure
     for (int j = 0; j < n; ++j) {
         const ggml_tensor * t = cgraph->nodes[i + j];
-        if (t->op == GGML_OP_MUL && t->src[0] == norm && is_f32_mat(t->src[1], H, 1)) { xn = t; m.norm_w = t->src[1]; }
+        if (t->op == GGML_OP_MUL && !hc && t->src[0] == first && is_f32_mat(t->src[1], H, 1)) { xn = t; m.norm_w = t->src[1]; }
     }
     if (!xn) { reject("no rms_norm*w"); return false; }
     for (int j = 0; j < n; ++j) {
@@ -857,8 +913,10 @@ bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const gg
             if (t->src[1] != nullptr || scale != 1.f || max_bias != 0.f || t->src[0] != router) {
                 reject("soft_max not plain softmax over router logits"); return false;
             }
+            softmax = t;
         } else if (t->op == GGML_OP_UNARY) {
             if (ggml_get_unary_op(t) != GGML_UNARY_OP_SIGMOID || t->src[0] != shgate) { reject("unary not sigmoid(shexp gate)"); return false; }
+            sigmoid = t;
         }
     }
     if (!router || !shgate || !sh_down || !glu_r || !glu_s || !down_id) { reject("missing block component"); return false; }
@@ -871,22 +929,33 @@ bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const gg
         reject("gate/up/down wiring differs"); return false;
     }
     float eps = 0.f;
-    memcpy(&eps, norm->op_params, sizeof(float));
+    if (!hc) { memcpy(&eps, first->op_params, sizeof(float)); }
     ggml_tensor * out = cgraph->nodes[end];
     if (out->type != GGML_TYPE_F32 || out->ne[0] != H || ggml_nrows(out) != nt || !ggml_is_contiguous(out)) { reject("output shape"); return false; }
+
+    if (hc) {
+        const ggml_tensor * shared = out->src[1];
+        if (router != first || !shared || shared->op != GGML_OP_MUL || shared->src[0] != sh_down ||
+                shared->src[1] != sigmoid || !hc_routed_sum(out->src[0], down_id, softmax)) {
+            reject("HC_POST input is not the routed sum plus gated shared expert");
+            return false;
+        }
+    }
 
     m.n_nodes = n; m.h = h; m.eps = eps; m.out = out; m.nt = (int) nt; m.hc = hc;
     m.gate_inp = router->src[0]; m.gate_inp_sh = shgate->src[0];
     m.gate_exps = g_r->src[0]; m.up_exps = u_r->src[0]; m.down_exps = down_id->src[0];
     m.gate_sh = g_s->src[0]; m.up_sh = u_s->src[0]; m.down_sh = sh_down->src[0];
-    for (const ggml_tensor * w : { m.gate_inp, m.gate_inp_sh, m.gate_exps, m.up_exps, m.down_exps, m.gate_sh, m.up_sh, m.down_sh, m.norm_w }) {
-        if (w->buffer == nullptr || w->buffer->buft != ggml_backend_cuda_buffer_type(ctx.device)) { reject("weight not in plain CUDA buffer"); return false; }
+    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
+    for (const ggml_tensor * w : { m.gate_inp, m.gate_inp_sh, m.gate_exps, m.up_exps, m.down_exps, m.gate_sh, m.up_sh, m.down_sh }) {
+        if (w->buffer == nullptr || w->buffer->buft != buft) { reject("weight not in plain CUDA buffer"); return false; }
     }
+    if (!hc && (m.norm_w->buffer == nullptr || m.norm_w->buffer->buft != buft)) { reject("norm not in plain CUDA buffer"); return false; }
     DevState & d = dev_state(ctx.device);
     if (d.grid <= 0) { reject("occupancy 0"); return false; }
     if (g_debug) {
         static bool once = false;
-        if (!once) { once = true; fprintf(stderr, "occamy-fused: fused MoE window %d..%d (%d nodes) %s -> %s\n", i, end, n, norm->name, out->name); }
+        if (!once) { once = true; fprintf(stderr, "occamy-fused: fused MoE window %d..%d (%d nodes) %s -> %s\n", i, end, n, first->name, out->name); }
     }
     return true;
 }
@@ -925,7 +994,7 @@ void ggml_cuda_occamy_moe_launch(ggml_backend_cuda_context & ctx, const ggml_cud
     P.L.down_sh     = (const uint8_t *) m.down_sh->data;
     P.h    = (const float *) m.h->data + (size_t) row * H;
     P.res  = m.hc ? d.zero_row : P.h;
-    P.norm = (const float *) m.norm_w->data;
+    P.norm = m.norm_w ? (const float *) m.norm_w->data : nullptr;
     P.out  = (out_override ? out_override : (float *) m.out->data) + (size_t) row * H;
     P.s    = d.scratch;
     P.eps  = m.eps;
@@ -961,7 +1030,7 @@ static void moe_launch_v2(ggml_backend_cuda_context & ctx, const ggml_cuda_occam
     P.L.down_sh     = (const uint8_t *) m.down_sh->data;
     P.h    = (const float *) m.h->data + (size_t) row * H;
     P.res  = m.hc ? d.zero_row : P.h;
-    P.norm = (const float *) m.norm_w->data;
+    P.norm = m.norm_w ? (const float *) m.norm_w->data : nullptr;
     P.out  = (out_override ? out_override : (float *) m.out->data) + (size_t) row * H;
     P.s    = d.scratch;
     P.eps  = m.eps;
