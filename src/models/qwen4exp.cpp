@@ -4,6 +4,8 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <cinttypes>
 
 static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
@@ -1365,6 +1367,11 @@ public:
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
 
+    // LLAMA_ENGRAM_HOST_GATHER=1: the host dequantizes the needed rows into this F32 input,
+    // so the graph has no CPU GET_ROWS split (and no split sync) before the GPU part
+    ggml_tensor * emb = nullptr;    // F32 [ple_head_dim, ple_n_heads * n_tokens]
+    std::vector<float> emb_buf;
+
     const llama_model & model;
 
     // the predecessor tokens live in the attention KV cells (ext.tok)
@@ -1444,7 +1451,28 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    // with host gather the rows tensor is not part of the graph (never allocated)
+    if (!emb) {
+        ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    } else {
+        const ggml_tensor * ple = model.per_layer_tok_embd;
+        const int64_t hd = ple->ne[0];
+        emb_buf.resize(hd * idx.size());
+        const char * base = (const char *) ple->data;
+        const auto * traits = ggml_get_type_traits(ple->type);
+        for (size_t k = 0; k < idx.size(); ++k) {
+            GGML_ASSERT(idx[k] >= 0 && idx[k] < ple->ne[1]);
+            const char * src = base + (size_t) idx[k] * ple->nb[1];
+            float * dst = emb_buf.data() + k * hd;
+            if (ple->type == GGML_TYPE_F32) {
+                memcpy(dst, src, hd * sizeof(float));
+            } else {
+                GGML_ASSERT(traits->to_float);
+                traits->to_float(src, dst, hd);
+            }
+        }
+        ggml_backend_tensor_set(emb, emb_buf.data(), 0, emb_buf.size()*sizeof(float));
+    }
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.
@@ -1513,10 +1541,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+
+    // opt-in: gather on the host only when the table lives in a host buffer (-ot per_layer_token_embd=CPU)
+    static const bool host_gather = [] {
+        const char * e = getenv("LLAMA_ENGRAM_HOST_GATHER");
+        return e && atoi(e) != 0;
+    }();
+    ggml_tensor * emb = nullptr;
+    if (host_gather && model.per_layer_tok_embd->buffer && model.per_layer_tok_embd->data &&
+            ggml_backend_buffer_is_host(model.per_layer_tok_embd->buffer)) {
+        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_input(ple_inp->emb);
+        emb = ple_inp->emb;
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    if (!emb) {
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    }
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", -1);
 
