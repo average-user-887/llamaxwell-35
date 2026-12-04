@@ -49,6 +49,7 @@ struct Scratch {
 struct Params {
     Layer L;
     const float * h;
+    const float * res;   // residual added to the output: h, or a zero row for HC models (GGML_CUDA_OCCAMY_MOE_HC)
     const float * norm;
     float * out;
     Scratch * s;
@@ -381,7 +382,7 @@ __global__ void __launch_bounds__(NT, 2) moe_v2(Params P) {
                       + w1 * dot2c<(DX & 16) != 0>(lds9(stg + (lane + 32) * 9), xs + (lane + 32) * CH, sums[lane + 32]);
             if (lane < 8) acc += gs * dot2c<(DX & 16) != 0>(lds9(stg + (lane + 64) * 9), xs + (lane + 64) * CH, sums[lane + 64]);
             acc = wsum(acc);
-            if (lane == 0) P.out[r] = P.h[r] + acc;
+            if (lane == 0) P.out[r] = P.res[r] + acc;
             __syncwarp();
         }
         if (TB && MOE2_DBG) {
@@ -412,7 +413,7 @@ __global__ void __launch_bounds__(NT, 2) moe_v2(Params P) {
                 float acc = __fmaf_rn(w0, dw[lane], __fmul_rn(w1, dw[lane + 32]));
                 if (lane < 8) acc = __fmaf_rn(gs, dw[lane + 64], acc);
                 acc = wsum(acc);
-                if (lane == 0) P.out[tbase + warp] = P.h[tbase + warp] + acc;
+                if (lane == 0) P.out[tbase + warp] = P.res[tbase + warp] + acc;
             }
         }
     }
@@ -588,7 +589,7 @@ __global__ void __launch_bounds__(NT3, 2) moe_v3(Params P) {
         float acc = __fmaf_rn(w0, dA, __fmul_rn(w1, dB));
         if (lane < 8) acc = __fmaf_rn(gs, dot2c<L3, true>(lds9(stg + lane * 9), xs + (lane + 64) * CH, sums[lane + 64]), acc);
         acc = wsum(acc);
-        if (lane == 0) P.out[r] = P.h[r] + acc;
+        if (lane == 0) P.out[r] = P.res[r] + acc;
         __syncwarp();
     }
 }
@@ -608,6 +609,7 @@ struct DevState {
     int grid_v3 = 0;   // WP4: co-resident grid of moe_v3 (512-thread blocks)
     float * v3_ref = nullptr;      // GGML_CUDA_MOE_V3_CHECK: reference output (2 rows)
     unsigned * v3_res = nullptr;   // [mismatch count, max |diff| bits]
+    float * zero_row = nullptr;    // Q4-C5: H zeros, residual for HC windows (GGML_CUDA_OCCAMY_MOE_HC)
     int grid_l3 = 0;   // MOE1: co-resident grid of moe_v2<0, 1|4|8|16> (GGML_CUDA_MOE_LOP3=1 with DOWNH=2)   // C07: co-resident grids of moe_v2<0, 1|4> and moe_v2<0, 1|4|8> (GGML_CUDA_MOE_DOWNH=1|2)
 };
 static DevState g_dev[GGML_CUDA_MAX_DEVICES];
@@ -635,6 +637,8 @@ static DevState & dev_state(int device) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaMalloc((void **)&d.scratch, sizeof(Scratch)));
         CUDA_CHECK(cudaMemset(d.scratch, 0, sizeof(Scratch)));
+        CUDA_CHECK(cudaMalloc((void **)&d.zero_row, 2 * H * sizeof(float)));
+        CUDA_CHECK(cudaMemset(d.zero_row, 0, 2 * H * sizeof(float)));
         int per_sm = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, moe_v2<0>, NT, SMEM2_FLOATS * sizeof(float)));
         const int nsm = ggml_cuda_info().devices[device].nsm;
@@ -735,6 +739,22 @@ bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const gg
     for (int j = i + 1; j < lim; ++j) {
         const ggml_tensor * t = cgraph->nodes[j];
         if (t->op == GGML_OP_ADD && (t->src[0] == h || t->src[1] == h)) { end = j; break; }
+    }
+    // Q4-C5 GGML_CUDA_OCCAMY_MOE_HC=1 (default off): hyper-connection models (qwen4exp) have no residual ADD; the
+    // stream merge is DSV4_HC_POST. The window then ends at ffn_out = moe_out + shexp * sigmoid(gate) and the
+    // fused kernel adds a zero row instead of h.
+    static const bool hc_ok = env_flag("GGML_CUDA_OCCAMY_MOE_HC");
+    bool hc = false;
+    if (end < 0 && hc_ok) {
+        for (int j = i + 1; j < lim && end < 0; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (t->op != GGML_OP_ADD) { continue; }
+            for (int k = 0; k < 2; ++k) {
+                const ggml_tensor * g = t->src[k];
+                if (g && g->op == GGML_OP_MUL && g->src[1] && g->src[1]->op == GGML_OP_UNARY &&
+                        ggml_get_unary_op(g->src[1]) == GGML_UNARY_OP_SIGMOID) { end = j; hc = true; break; }
+            }
+        }
     }
     if (end < 0) { reject("no residual ADD within 128 nodes"); return false; }
     const int n = end - i + 1;
@@ -855,7 +875,7 @@ bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const gg
     ggml_tensor * out = cgraph->nodes[end];
     if (out->type != GGML_TYPE_F32 || out->ne[0] != H || ggml_nrows(out) != nt || !ggml_is_contiguous(out)) { reject("output shape"); return false; }
 
-    m.n_nodes = n; m.h = h; m.eps = eps; m.out = out; m.nt = (int) nt;
+    m.n_nodes = n; m.h = h; m.eps = eps; m.out = out; m.nt = (int) nt; m.hc = hc;
     m.gate_inp = router->src[0]; m.gate_inp_sh = shgate->src[0];
     m.gate_exps = g_r->src[0]; m.up_exps = u_r->src[0]; m.down_exps = down_id->src[0];
     m.gate_sh = g_s->src[0]; m.up_sh = u_s->src[0]; m.down_sh = sh_down->src[0];
@@ -904,6 +924,7 @@ void ggml_cuda_occamy_moe_launch(ggml_backend_cuda_context & ctx, const ggml_cud
     P.L.up_sh       = (const uint8_t *) m.up_sh->data;
     P.L.down_sh     = (const uint8_t *) m.down_sh->data;
     P.h    = (const float *) m.h->data + (size_t) row * H;
+    P.res  = m.hc ? d.zero_row : P.h;
     P.norm = (const float *) m.norm_w->data;
     P.out  = (out_override ? out_override : (float *) m.out->data) + (size_t) row * H;
     P.s    = d.scratch;
@@ -939,6 +960,7 @@ static void moe_launch_v2(ggml_backend_cuda_context & ctx, const ggml_cuda_occam
     P.L.up_sh       = (const uint8_t *) m.up_sh->data;
     P.L.down_sh     = (const uint8_t *) m.down_sh->data;
     P.h    = (const float *) m.h->data + (size_t) row * H;
+    P.res  = m.hc ? d.zero_row : P.h;
     P.norm = (const float *) m.norm_w->data;
     P.out  = (out_override ? out_override : (float *) m.out->data) + (size_t) row * H;
     P.s    = d.scratch;

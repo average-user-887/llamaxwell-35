@@ -17,6 +17,7 @@ struct ggml_cuda_occamy_moe_match {
     const ggml_tensor * gate_exps = nullptr, * up_exps = nullptr, * down_exps = nullptr;
     const ggml_tensor * gate_sh = nullptr, * up_sh = nullptr, * down_sh = nullptr;
     ggml_tensor * out = nullptr;
+    bool hc = false;                 // Q4-C5: HC window (no residual ADD, last = ffn_out); kernel adds zeros instead of h
     int nt = 1;                      // D1b: tokens in the window (2 only with GGML_CUDA_OCCAMY_N2SPLIT=1; launched once per row)
 };
 
