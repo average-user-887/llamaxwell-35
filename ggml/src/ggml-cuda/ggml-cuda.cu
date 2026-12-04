@@ -3807,7 +3807,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     static thread_local bool inside_state_direct=false;
 
     // native-occamy Track G: whole qwen35moe GDN layer segment (attn_norm .. attention residual add) as one fused decode kernel
-    if (!inside_state_direct && node->op == GGML_OP_RMS_NORM && ggml_cuda_occamy_gdn_enabled() && cuda_ctx->stream_context().concurrent_events.empty()) {
+    if (!inside_state_direct && (node->op == GGML_OP_RMS_NORM || (node->op == GGML_OP_MUL_MAT && ggml_cuda_occamy_gdn_q4())) && ggml_cuda_occamy_gdn_enabled() && cuda_ctx->stream_context().concurrent_events.empty()) {
         ggml_cuda_occamy_gdn_match m;
         if (ggml_cuda_occamy_gdn_match_window(*cuda_ctx, cgraph, i, m)) {
             if(m.n_seqs==2 && ggml_cuda_occamy_n2split() && ggml_cuda_occamy_gdn_split2(*cuda_ctx, m)) {

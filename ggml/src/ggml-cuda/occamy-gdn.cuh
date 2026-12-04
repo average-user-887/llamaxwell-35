@@ -35,6 +35,7 @@ struct ggml_cuda_occamy_gdn_match {
 
 bool ggml_cuda_occamy_gdn_enabled();
 int  ggml_cuda_occamy_gdn_check_budget();   // remaining CHECK windows (decrements)
+bool ggml_cuda_occamy_gdn_q4();   // Q4-O1: GGML_CUDA_OCCAMY_GDN_Q4=1
 bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, ggml_cuda_occamy_gdn_match & m);
 void ggml_cuda_occamy_gdn_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m, float * out_override);
 // D1b (GGML_CUDA_OCCAMY_N2SPLIT=1): two-sequence window as two n=1 fused launches after a general host-decided state gather.

@@ -729,6 +729,7 @@ static bool repack() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_REP
 // Q4-O1, default OFF: Qwen4 GDN window (sigmoid gate, merged qkv_gate/beta_alpha views, HC residual). Kernel variant
 // G=1 is instantiated below; the Qwen4 matcher branch is not written yet, so with the flag on only a diagnostic is printed.
 static bool gdn_q4() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_Q4"); return on; }
+bool ggml_cuda_occamy_gdn_q4() { return gdn_q4(); }
 template __global__ void gdn_fused<0, 1, 1, 0, 1, 1>(Params);
 template __global__ void gdn_fused<0, 0, 0, 0, 0, 1>(Params);
 template __global__ void gdn_fused2<1>(const Params2);
@@ -846,9 +847,12 @@ static bool on_device(ggml_backend_cuda_context & ctx, const ggml_tensor * t) {
 
 bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, ggml_cuda_occamy_gdn_match & m) {
     const ggml_tensor * norm = cgraph->nodes[i];
-    if (norm->op != GGML_OP_RMS_NORM) { return false; }
-    const ggml_tensor * h = norm->src[0];
+    // Q4-O1: Qwen4 window starts at the merged qkv+gate MUL_MAT reading the HC-mixed stream h (no attn_norm)
+    const bool q4w = norm->op == GGML_OP_MUL_MAT && gdn_q4() && is_q4_mat(norm->src[0], H, NQKV + DI);
+    if (norm->op != GGML_OP_RMS_NORM && !q4w) { return false; }
+    const ggml_tensor * h = q4w ? norm->src[1] : norm->src[0];
     const int ns=(int)ggml_nrows(h);
+    if (q4w && ns != 1) { return false; }   // Q4-O1: single-sequence launch only
     if (gdn_q4() && g_debug) {   // Q4-O1 diagnostic: why the Qwen4 window start is rejected (once per distinct shape/op)
         static std::set<std::string> seen;
         char b[256];
@@ -870,7 +874,8 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     for (int j = i + 1; j < lim; ++j) {
         const ggml_tensor * t = cgraph->nodes[j];
         if (t->op == GGML_OP_GATED_DELTA_NET) { has_gdn = true; }
-        if (t->op == GGML_OP_ADD && (t->src[0] == h || t->src[1] == h)) { end = j; break; }
+        if (!q4w && t->op == GGML_OP_ADD && (t->src[0] == h || t->src[1] == h)) { end = j; break; }
+        if (q4w && t->op == GGML_OP_MUL_MAT && is_q4_mat(t->src[0], DI, H)) { end = j; break; }   // ssm_out: HC combine stays outside
     }
     if (!has_gdn) { return false; }   // not a GDN layer: stay silent, the MoE matcher owns those windows
     static std::set<std::string> dumped;
@@ -938,6 +943,7 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
         const ggml_tensor * t = cgraph->nodes[i + j];
         if (t->op == GGML_OP_MUL && t->src[0] == norm && is_f32_leaf(t->src[1], H, 1)) { xn = t; m.norm_w = t->src[1]; }
     }
+    if (q4w) { xn = h; }
     if (!xn) { return rej("no rms_norm*w"); }
 
     const ggml_tensor * mm_qkv = nullptr, * mm_gate = nullptr, * mm_ab[2] = { nullptr, nullptr }, * mm_out = nullptr;
@@ -948,13 +954,18 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     const ggml_tensor * rms_q = nullptr, * rms_k = nullptr, * rms_g = nullptr, * sc_q = nullptr, * sc_k = nullptr;
     const ggml_tensor * mul_norm = nullptr, * mul_z = nullptr, * cpy_conv = nullptr, * cpy_ssm = nullptr;
     int n_ab = 0;
-    for (int j = 1; j < n; ++j) {
+    for (int j = q4w ? 0 : 1; j < n; ++j) {
         const ggml_tensor * t = cgraph->nodes[i + j];
         cur = i + j;
         switch (t->op) {
             case GGML_OP_MUL_MAT: {
                 const ggml_tensor * w = t->src[0];
-                if (vroot(t->src[1]) == xn && t->ne[1] == ns && t->ne[2] == 1) {
+                if (q4w && t->src[1] == h && t->ne[1] == ns && t->ne[2] == 1) {
+                    if (is_q4_mat(w, H, NQKV + DI) && !mm_qkv) { mm_qkv = mm_gate = t; m.gate_offs = ggml_row_size(w->type, H) * NQKV; }
+                    else if (is_q4_mat(w, H, 2 * NVH) && n_ab == 0) { mm_ab[0] = mm_ab[1] = t; n_ab = 2; }
+                    else { return rej("q4: unexpected mul_mat on h"); }
+                } else if (q4w && t->src[1] == h) { return rej("q4: mul_mat on h shape"); }
+                else if (vroot(t->src[1]) == xn && t->ne[1] == ns && t->ne[2] == 1) {
                     if (is_q4_mat(w, H, NQKV)) { mm_qkv = t; }
                     else if (is_q4_mat(w, H, DI)) { mm_gate = t; }
                     else if (is_q4_mat(w, H, NVH) && n_ab < 2) { mm_ab[n_ab++] = t; }
@@ -987,10 +998,12 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
             case GGML_OP_UNARY: {
                 const ggml_unary_op u = ggml_get_unary_op(t);
                 if (u == GGML_UNARY_OP_SILU && t->src[0] == conv) { silu_conv = t; }
-                else if (u == GGML_UNARY_OP_SILU && mm_gate && vroot(t->src[0]) == mm_gate) { silu_z = t; }
+                else if (!q4w && u == GGML_UNARY_OP_SILU && mm_gate && vroot(t->src[0]) == mm_gate) { silu_z = t; }
+                else if (q4w && u == GGML_UNARY_OP_SIGMOID && mm_gate && vroot(t->src[0]) == mm_gate) { silu_z = t; }   // Qwen4 sigmoid(z)
                 else if (u == GGML_UNARY_OP_SOFTPLUS && t->src[0] == add_dt) { softplus = t; }
                 else if (u == GGML_UNARY_OP_SIGMOID && n_ab == 2 && (vroot(t->src[0]) == mm_ab[0] || vroot(t->src[0]) == mm_ab[1])) {
                     sigm = t; m.wbeta = vroot(t->src[0])->src[0];
+                    if (q4w && t->src[0]->view_offs != 0) { return rej("q4: beta view offset"); }
                 }
                 else { return rej("unexpected unary"); }
             } break;
@@ -999,6 +1012,7 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
                 const ggml_tensor * a = t->src[0], * b = t->src[1];
                 if (!is_f32_leaf(b, NVH, 1) || n_ab == 0 || !(vroot(a) == mm_ab[0] || (n_ab == 2 && vroot(a) == mm_ab[1]))) { return rej("unexpected add"); }
                 add_dt = t; m.dt_bias = b; m.walpha = vroot(a)->src[0];
+                if (q4w) { if (a->view_offs != (size_t) NVH * 4) { return rej("q4: alpha view offset"); } m.alpha_offs = ggml_row_size(m.walpha->type, H) * NVH; }
             } break;
             case GGML_OP_MUL: {
                 if (t == xn) { break; }
@@ -1064,10 +1078,11 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     if ((zero_conv_root && zero_conv_root != vroot(gr_conv->src[0])) || (zero_ssm_root && zero_ssm_root != vroot(gr_ssm->src[0]))) {
         return rej("state_zero row not in the get_rows source");
     }
-    if (m.walpha == m.wbeta) { return rej("alpha/beta resolve to the same weight"); }
+    if (!q4w && m.walpha == m.wbeta) { return rej("alpha/beta resolve to the same weight"); }
     if (vroot(mm_out->src[1]) != mul_z) { return rej("ssm_out input is not the gated norm output"); }
     ggml_tensor * out = cgraph->nodes[end];
-    if (!((vroot(out->src[0]) == mm_out && out->src[1] == h) || (vroot(out->src[1]) == mm_out && out->src[0] == h))) { return rej("residual add wiring"); }
+    if (q4w) { if (out != mm_out) { return rej("q4: window end is not ssm_out"); } m.q4 = 1; m.norm_w = m.ssm_norm; /* unused by G=1 */ }
+    else if (!((vroot(out->src[0]) == mm_out && out->src[1] == h) || (vroot(out->src[1]) == mm_out && out->src[0] == h))) { return rej("residual add wiring"); }
     if (out->type != GGML_TYPE_F32 || out->ne[0] != H || ggml_nrows(out) != ns || !ggml_is_contiguous(out)) { return rej("output shape"); }
     if (m.conv_stride < CONV_N || m.ssm_stride < SSM_N || ((uintptr_t) m.conv_base & 15) || ((uintptr_t) m.ssm_base & 15) ||
         ((uintptr_t) m.conv_out & 15) || ((uintptr_t) m.state_out & 15)) { return rej("state layout/alignment"); }
