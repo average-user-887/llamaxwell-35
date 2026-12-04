@@ -729,7 +729,6 @@ static bool repack() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_REP
 // Q4-O1, default OFF: Qwen4 GDN window (sigmoid gate, merged qkv_gate/beta_alpha views, HC residual). Kernel variant
 // G=1 is instantiated below; the Qwen4 matcher branch is not written yet, so with the flag on only a diagnostic is printed.
 static bool gdn_q4() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_Q4"); return on; }
-bool ggml_cuda_occamy_gdn_q4() { return gdn_q4(); }
 template __global__ void gdn_fused<0, 1, 1, 0, 1, 1>(Params);
 template __global__ void gdn_fused<0, 0, 0, 0, 0, 1>(Params);
 template __global__ void gdn_fused2<1>(const Params2);
@@ -819,6 +818,8 @@ static DevState & dev_state(int device) {
 } // namespace occamy_gdn
 
 using namespace occamy_gdn;
+
+bool ggml_cuda_occamy_gdn_q4() { return gdn_q4(); }
 
 bool ggml_cuda_occamy_gdn_enabled() {
     static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN");
