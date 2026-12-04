@@ -6454,9 +6454,20 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DSV4_HC_COMB:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
-        case GGML_OP_DSV4_HC_PRE:
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                op->type == GGML_TYPE_F32;
+        case GGML_OP_DSV4_HC_PRE: {
+            // plain: weights [hc, n_tokens]; gated (qwen4exp): gate [n_embd, hc, n_tokens], F32 only
+            const ggml_tensor * x = op->src[0];
+            const ggml_tensor * w = op->src[1];
+            if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (x->ne[3] != 1 || w->ne[3] != 1 || op->ne[0] != x->ne[0] || op->ne[1] != x->ne[2]) {
+                return false;
+            }
+            const bool gated = ggml_get_op_params_i32(op, 1) != 0;
+            return gated ? (w->ne[0] == x->ne[0] && w->ne[1] == x->ne[1] && w->ne[2] == x->ne[2])
+                         : (w->ne[0] == x->ne[1] && w->ne[1] == x->ne[2] && w->ne[2] == 1);
+        }
         case GGML_OP_DSV4_HC_POST:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&

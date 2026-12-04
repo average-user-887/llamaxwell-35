@@ -9750,6 +9750,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
+    // Qwen4-35B-A3B (qwen4exp): n_embd 2048, 4 hyper-connection streams, batch 1 and 512
+    for (int64_t n_tokens : {1, 512}) {
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, n_tokens));
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, n_tokens, true));
+    }
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
@@ -12542,6 +12547,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // Qwen4-35B-A3B gated hc_pre: n_embd 2048, hc 4, batch 1 and 512
+    for (int64_t n_tokens : {1, 512}) {
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, n_tokens, true));
+    }
 
     return test_cases;
 }
