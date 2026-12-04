@@ -12,6 +12,8 @@
 struct ggml_cuda_occamy_gdn_match {
     int n_nodes = 0;
     int n_seqs = 1;
+    int q4 = 0;                              // Q4-O1: 1 = Qwen4 window (kernel G=1); set only by the (TODO) Qwen4 matcher branch
+    size_t gate_offs = 0, alpha_offs = 0, beta_offs = 0;   // Q4-O1: byte offsets into merged qkv_gate / beta_alpha weights
     const ggml_tensor *gr_ssm=nullptr,*gdn=nullptr,*cpy_ssm=nullptr;
     const ggml_tensor * h = nullptr;         // residual stream in [2048]
     const ggml_tensor * norm_w = nullptr;    // attn_norm [2048]

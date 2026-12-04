@@ -1231,9 +1231,9 @@ static Params fill_params(const ggml_cuda_occamy_gdn_match & m, float * out_over
     P.L.dt_bias   = (const float *) m.dt_bias->data;
     P.L.ssm_norm  = (const float *) m.ssm_norm->data;
     P.L.qkv   = (const uint8_t *) m.wqkv->data;
-    P.L.gate  = (const uint8_t *) m.wgate->data;
-    P.L.alpha = (const uint8_t *) m.walpha->data;
-    P.L.beta  = (const uint8_t *) m.wbeta->data;
+    P.L.gate  = (const uint8_t *) m.wgate->data + m.gate_offs;
+    P.L.alpha = (const uint8_t *) m.walpha->data + m.alpha_offs;
+    P.L.beta  = (const uint8_t *) m.wbeta->data + m.beta_offs;
     P.L.out   = (const uint8_t *) m.wout->data;
     P.h   = (const float *) m.h->data;
     P.out = out_override ? out_override : (float *) m.out->data;
@@ -1256,6 +1256,13 @@ static void gdn_launch_impl(ggml_backend_cuda_context & ctx, const ggml_cuda_occ
     if (m.zero_conv && !ov) { CUDA_CHECK(cudaMemsetAsync(m.zero_conv, 0, CONV_N * sizeof(float), st)); }
     if (m.zero_ssm && !ov)  { CUDA_CHECK(cudaMemsetAsync(m.zero_ssm,  0, SSM_N  * sizeof(float), st)); }
     const size_t smem = SMEM2_FLOATS * sizeof(float);
+    if (m.q4) {   // Q4-O1: Qwen4 window, G=1 (single-sequence; RP path when packed ssm_out is available)
+        const uint8_t * pk = (!three && repack() && d.grid_rp > 0) ? rp_lookup(ctx.device, m.wout, st) : nullptr;
+        if (pk) { P.L.out = pk; gdn_fused<0, 1, 1, 0, 1, 1><<<d.grid_rp, NT, SMEM3_FLOATS * sizeof(float), st>>>(P); }
+        else    { gdn_fused<0, 0, 0, 0, 0, 1><<<d.grid, NT, smem, st>>>(P); }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const bool rqk = qk_reuse();
     if (!three && repack() && d.grid_rp > 0) {
         if (const uint8_t * pk = rp_lookup(ctx.device, m.wout, st)) {
