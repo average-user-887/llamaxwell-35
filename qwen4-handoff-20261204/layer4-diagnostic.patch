@@ -1,0 +1,167 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 228545f..765f85d 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3796,7 +3796,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+ }
+ 
+ // try and fuse nodes and return the number of nodes to skip
+-static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, bool skip_hc_moe = false) {
+ 
+     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
+     if (disable_fusion) {
+@@ -3804,6 +3804,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+     }
+ 
+     ggml_tensor * node = cgraph->nodes[i];
++    static const int ablate = getenv("GGML_CUDA_HC_ABLATE_STOCK_FFN") ? atoi(getenv("GGML_CUDA_HC_ABLATE_STOCK_FFN")) : 0;
++    if (ablate) {
++        const auto begins = [node](const char * name) { return strncmp(node->name, name, strlen(name)) == 0; };
++        if ((ablate & 1) && (begins("ffn_moe_probs-") || begins("ffn_moe_argsort-"))) { return 0; }
++        if ((ablate & 2) && (begins("ffn_moe_gate-") || begins("ffn_moe_up-") || begins("ffn_gate-") || begins("ffn_up-"))) { return 0; }
++        if ((ablate & 4) && (begins("ffn_moe_weighted-") || begins("shared_expert_gate_sigmoid-"))) { return 0; }
++    }
+     static thread_local bool inside_state_direct=false;
+ 
+     // native-occamy Track G: whole qwen35moe GDN layer segment (attn_norm .. attention residual add) as one fused decode kernel
+@@ -3955,7 +3962,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+     }
+ 
+     // Occamy MoE decode: RMS_NORM to residual ADD, or router to HC_POST input.
+-    if ((node->op == GGML_OP_RMS_NORM || (node->op == GGML_OP_MUL_MAT && ggml_cuda_occamy_moe_hc_enabled())) &&
++    if (!skip_hc_moe && (node->op == GGML_OP_RMS_NORM || (node->op == GGML_OP_MUL_MAT && ggml_cuda_occamy_moe_hc_enabled())) &&
+             ggml_cuda_occamy_enabled() && cuda_ctx->stream_context().concurrent_events.empty()) {
+         ggml_cuda_occamy_moe_match m;
+         if (ggml_cuda_occamy_moe_match_window(*cuda_ctx, cgraph, i, m)) {
+@@ -3970,16 +3977,80 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                 const int64_t n = ggml_nelements(m.out);
+                 ggml_cuda_pool_alloc<float> tmp(cuda_ctx->pool(), n);
+                 ggml_cuda_occamy_moe_launch(*cuda_ctx, m, tmp.get());
+-                std::vector<float> a(n), b(n);
++                std::vector<float> a(n), b(n), h_snapshot;
++                static int snapshot_budget = getenv("GGML_CUDA_OCCAMY_HC_CROSS_SNAPSHOT") ? atoi(getenv("GGML_CUDA_OCCAMY_HC_CROSS_SNAPSHOT")) : 0;
++                const bool capture = m.hc && snapshot_budget > 0;
++                if (capture) {
++                    --snapshot_budget;
++                    h_snapshot.resize(n);
++                    CUDA_CHECK(cudaMemcpyAsync(h_snapshot.data(), m.h->data, n * sizeof(float), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++                }
+                 CUDA_CHECK(cudaMemcpyAsync(a.data(), tmp.get(), n * sizeof(float), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+-                cuda_ctx->q8r_valid = false;
+-                cuda_ctx->q8r_pend  = false;
++                static const bool stock_dispatch = getenv("GGML_CUDA_OCCAMY_HC_CHECK_DISPATCH") != nullptr;
++                const bool layer4 = m.hc && strcmp(m.out->name, "ffn_out-4") == 0;
++                const bool normal = m.hc && stock_dispatch && !layer4;
++                auto dump_hex = [](const char * name, const void * bytes, size_t width) {
++                    const auto * src = static_cast<const uint8_t *>(bytes);
++                    constexpr char hex[] = "0123456789abcdef";
++                    std::string bits(2 * width, '0');
++                    for (size_t j = 0; j < width; ++j) {
++                        bits[2*j] = hex[src[j] >> 4]; bits[2*j+1] = hex[src[j] & 15];
++                    }
++                    fprintf(stderr, "HC_LAYER4 %s %s\n", name, bits.c_str());
++                };
++                auto dump_quant = [&](const char * tag, const ggml_tensor * t) {
++                    const size_t cols = t->ne[0], rows = ggml_nrows(t);
++                    GGML_ASSERT(ggml_is_contiguous(t) && t->type == GGML_TYPE_F32);
++                    ggml_cuda_pool_alloc<block_q8_1> q(cuda_ctx->pool(), cols * rows / QK8_1);
++                    quantize_row_q8_1_cuda(static_cast<const float *>(t->data), nullptr, q.get(), GGML_TYPE_Q4_0,
++                            cols, cols, cols*rows, cols*rows, cols, rows, 1, 1, cuda_ctx->stream());
++                    std::vector<block_q8_1> buffer(cols * rows / QK8_1);
++                    CUDA_CHECK(cudaMemcpyAsync(buffer.data(), q.get(), buffer.size()*sizeof(block_q8_1), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++                    dump_hex(tag, buffer.data(), buffer.size()*sizeof(block_q8_1));
++                };
++                if (layer4) { dump_quant("Q8-input", m.h); }
++                if (!normal) {
++                    cuda_ctx->q8r_valid = false;
++                    cuda_ctx->q8r_pend  = false;
++                }
+                 for (int j = i; j < i + m.n_nodes; ++j) {
+                     ggml_tensor * t = cgraph->nodes[j];
+                     if (ggml_cuda_is_view_or_noop(t) || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) { continue; }
+-                    cuda_ctx->q8r_valid = false;
+-                    cuda_ctx->q8r_pend  = false;
+-                    ggml_cuda_compute_forward(*cuda_ctx, t);
++                    if (normal) {
++                        cuda_ctx->q8r_invalidate_if_overlaps(t);
++                        const int skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, j, true);
++                        if (skip) {
++                            GGML_ASSERT(j + skip < i + m.n_nodes);
++                            if (strcmp(m.out->name, "ffn_out-35") == 0) {
++                                fprintf(stderr, "HC_CHECK_DISPATCH %s %s -> %s (%d nodes)\n",
++                                        m.out->name, t->name, cgraph->nodes[j + skip]->name, skip + 1);
++                            }
++                            for (int z = 1; z <= skip; ++z) { cuda_ctx->q8r_invalidate_if_overlaps(cgraph->nodes[j + z]); }
++                            if (cuda_ctx->q8r_pend) {
++                                cuda_ctx->q8r_pend = false;
++                                cuda_ctx->q8r_valid = true;
++                            }
++                            j += skip;
++                            continue;
++                        }
++                    } else {
++                        cuda_ctx->q8r_valid = false;
++                        cuda_ctx->q8r_pend  = false;
++                    }
++                    const bool ok = ggml_cuda_compute_forward(*cuda_ctx, t);
++                    GGML_ASSERT(ok);
++                    if (layer4 && (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID ||
++                            t->op == GGML_OP_GLU || t->op == GGML_OP_SOFT_MAX || t->op == GGML_OP_ARGSORT ||
++                            t->op == GGML_OP_DIV || strncmp(t->name, "ffn_moe_out-", 12) == 0 ||
++                            strncmp(t->name, "ffn_shexp_gated-", 16) == 0 || t == m.out)) {
++                        const size_t width = ggml_nbytes(t);
++                        std::vector<uint8_t> buffer(width);
++                        CUDA_CHECK(cudaMemcpyAsync(buffer.data(), t->data, width, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++                        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++                        dump_hex(t->name, buffer.data(), width);
++                        if (t->op == GGML_OP_GLU) { dump_quant(t->src[0]->op == GGML_OP_MUL_MAT_ID ? "Q8-routed-glu" : "Q8-shared-glu", t); }
++                    }
+                 }
+                 cuda_ctx->q8r_valid = false;
+                 cuda_ctx->q8r_pend  = false;
+@@ -3993,11 +4064,40 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                     mb = std::max(mb, (double) fabsf(b[k]));
+                 }
+                 const double mr = mb > 0 ? ma / mb : ma > 0 ? INFINITY : 0;
+-                fprintf(stderr, "occamy-fused CHECK %s: max_abs %.3e max|ref| %.3e rel %.3e nonfinite %lld/%lld\n",
+-                        m.out->name, ma, mb, mr, (long long) nonfinite, (long long) n);
++                if (capture) {
++                    const auto emit = [&](const char * name, const std::vector<float> & values) {
++                        constexpr char hex[] = "0123456789abcdef";
++                        std::string bits(8 * values.size(), '0');
++                        for (size_t j = 0; j < values.size(); ++j) {
++                            uint32_t u;
++                            memcpy(&u, &values[j], sizeof(u));
++                            for (int k = 0; k < 8; ++k) { bits[8 * j + k] = hex[(u >> (28 - 4 * k)) & 15u]; }
++                        }
++                        fprintf(stderr, "HC_CROSS %s %s %s\n", m.out->name, name, bits.c_str());
++                    };
++                    emit("input", h_snapshot);
++                    emit("normal", b);
++                    emit("fused", a);
++                }
++                fprintf(stderr, "occamy-fused CHECK %s: max_abs %.3e max|ref| %.3e rel %.3e nonfinite %lld/%lld ref=%s\n",
++                        m.out->name, ma, mb, mr, (long long) nonfinite, (long long) n, normal ? "normal-dispatch" : "per-node");
++                static const bool keep_fused = getenv("GGML_CUDA_OCCAMY_HC_CHECK_KEEP_FUSED") != nullptr;
++                if (m.hc && keep_fused) {
++                    CUDA_CHECK(cudaMemcpyAsync(m.out->data, tmp.get(), n * sizeof(float), cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
++                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++                }
+                 return m.n_nodes - 1;
+             }
+-            ggml_cuda_occamy_moe_launch(*cuda_ctx, m, nullptr);
++            static const bool tmp_output = getenv("GGML_CUDA_OCCAMY_HC_FORCE_TMP") != nullptr;
++            if (m.hc && tmp_output) {
++                const int64_t n = ggml_nelements(m.out);
++                ggml_cuda_pool_alloc<float> tmp(cuda_ctx->pool(), n);
++                ggml_cuda_occamy_moe_launch(*cuda_ctx, m, tmp.get());
++                CUDA_CHECK(cudaMemcpyAsync(m.out->data, tmp.get(), n * sizeof(float), cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
++                CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++            } else {
++                ggml_cuda_occamy_moe_launch(*cuda_ctx, m, nullptr);
++            }
+             cuda_ctx->q8r_valid = false;
+             cuda_ctx->q8r_pend  = false;
+             return m.n_nodes - 1;

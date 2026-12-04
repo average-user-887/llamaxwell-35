@@ -17,6 +17,17 @@ Maxwell Quadro M6000, same build `ce3f4d9`. Mean tok/s across two 64-token runs 
 
 Measured CUDA module SHA-256 `a0beff15009236aa8e641b1fb43fd90575fd187f966fc0cf66d8ca6df485e57a` (`ce3f4d9`) and `4d9aaa84ad7e88c6ce58d17f1a3ebd3de13fcf8f9024cfc0ace9dc28c56a204e` (`a9b021c`).
 
-## Layer-4 follow-up in progress
+## Layer-4 error amplification
 
-A CPU replay of the archived layer-4 input pair found identical activation scales in all 64 Q8 blocks and identical int8 codes. The FP16 original-input sum in zero-based block 42 changed from 1.7919921875 to 1.791015625. Across those inputs, the same FFN implementation showed 4.64e-4 max absolute output difference. This localizes a candidate amplification mechanism for intervention.
+A staged CUDA replay compared the first-decode layer-4 FFN using the same per-node reference math on the inputs from the two trajectories. The maximum difference between the FP32 inputs was 2.38e-7. The input Q8_1 scales and all 2,048 int8 codes agreed. One FP16 original-input sum changed in block 42 (zero-based), from 1.7919921875 to 1.791015625. Router top-nine expert IDs agreed, with a rank-8/9 logit margin around 0.015513.
+
+| Stage | Cross-trajectory difference |
+|---|---|
+| Routed gate / up | 3.18e-4 / 2.30e-4 max absolute |
+| Requantized SwiGLU | 31 routed and 4 shared int8 code changes |
+| Routed / shared down | 1.177e-3 / 3.604e-3 max absolute |
+| Retained per-node FFN result | Fused-trajectory input minus stock input was −4.63583e-4 at index 1157, the largest difference |
+
+The change enters the Q4_0 dot product through the input-sum correction `-8 * d4[42] * delta_sum`, where `d4[42]` is the row's weight-block scale. An independent CPU reconstruction using the fixture's exact weights and that single-sum correction produced −4.64018e-4 at index 1157 and a worst elementwise reconstruction error of 1.27e-6 against the observed GPU delta. This explains the measured layer-4 amplification on this input pair. The source of the earlier trajectory difference remains open.
+
+The [layer-4 diagnostic overlay](layer4-diagnostic.patch) applies after the cumulative source patch. Its CUDA module SHA-256 was `2fddf5c8dd107839f55574c5dbce10cd2c1330b9a3021b1cad33abb9551c9332`. Patch SHA-256 is `9fc66f928579f09b9cd720e87bae0ba20101912b0fc024176e4b12e2741823af`. Use both HC switches at 1, set `GGML_CUDA_OCCAMY_CHECK=80`, `GGML_CUDA_OCCAMY_HC_CHECK_DISPATCH=1` and `GGML_CUDA_OCCAMY_HC_CROSS_SNAPSHOT=44`, and generate two tokens for the short fixture. Set `GGML_CUDA_OCCAMY_HC_CHECK_KEEP_FUSED=1` in the fused trajectory only, and leave the variable unset in the stock trajectory. The overlay executes per-node CUDA for the layer-4 reference and dumps intermediate activations for local comparison. Keep these experimental runs separate from timed runs.
