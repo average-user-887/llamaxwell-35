@@ -16,3 +16,7 @@ Maxwell Quadro M6000, same build `ce3f4d9`. Mean tok/s across two 64-token runs 
 - With HC off, Qwen3.6 on `498585b` and `a9b021c` matched all 128 generated IDs and both full outputs for two greedy completions. CUDA vs CPU backend-op checks on `a9b021c` passed 1,997 supported cases across 13 ops, with 38 skips.
 
 Measured CUDA module SHA-256 `a0beff15009236aa8e641b1fb43fd90575fd187f966fc0cf66d8ca6df485e57a` (`ce3f4d9`) and `4d9aaa84ad7e88c6ce58d17f1a3ebd3de13fcf8f9024cfc0ace9dc28c56a204e` (`a9b021c`).
+
+## Layer-4 follow-up in progress
+
+A CPU replay of the archived layer-4 input pair found identical activation scales in all 64 Q8 blocks and identical int8 codes. The FP16 original-input sum in zero-based block 42 changed from 1.7919921875 to 1.791015625. Across those inputs, the same FFN implementation showed 4.64e-4 max absolute output difference. This localizes a candidate amplification mechanism for intervention.

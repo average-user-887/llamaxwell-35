@@ -31,3 +31,19 @@ The C5 comparisons used one slot, context 4096, batch and ubatch 2048, flash att
 ## Claude continuation
 
 Read [C5 evidence](c5-evidence.md). Keep HC fusion opt-in while parity is open. Reproduce the first-decode layer-4 FFN difference with identical inputs and selected route, then determine the first material difference among router logits, top-k selection and normalization, expert projections, routed reduction, and the shared branch. Check that the input capture and replacements preserve normal dispatch and retained outputs. Use a single-layer replay before another full-model benchmark. If a candidate fix closes that difference, check token-2 pre-sampling probabilities and repeat the two greedy completions. Preserve any remaining mismatch as open and keep the speed and correctness receipts scoped to their fixtures.
+
+For the recorded timing configuration, source [c5-common.env](c5-common.env) with automatic export enabled and run the patched server. Set `HANDOFF_DIR` to this directory and `MODEL_GGUF` to the first shard of your fixture. The command below selects the Q8_1 arm.
+
+```bash
+set -a
+. "$HANDOFF_DIR/c5-common.env"
+set +a
+unset GGML_CUDA_OCCAMY_CHECK GGML_CUDA_OP_PROF
+GGML_CUDA_OCCAMY_MOE_HC=1 GGML_CUDA_OCCAMY_MOE_HC_Q8=1 \
+LD_LIBRARY_PATH="$PWD/build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  build/bin/llama-server -m "$MODEL_GGUF" -ot per_layer_token_embd=CPU \
+  -ngl 999 -np 1 -c 4096 -b 2048 -ub 2048 -fa on \
+  --mixed-batch-size 1024 --prefill-single-stream --jinja --metrics -lv 4
+```
+
+Record timings after warmup and keep the model, prompt token IDs, decoding settings, caches and number of repeats matched across arms. The reference fixture's first-shard SHA-256 was `dd171437aa210d8caa587107634d2204b21713675d4d70af33061c7733147b18`.
