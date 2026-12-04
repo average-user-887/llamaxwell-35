@@ -1071,6 +1071,8 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
             case GGML_OP_CPY: {
                 if (ggml_nelements(t) == 0) { break; }   // build_rs states_extra (n_rs == n_seqs)
                 const ggml_tensor * src = t->src[0];
+                // Q4-N7: Qwen4 stores the conv tail as cpy(cont(view(concat))) (build_conv_state_at); look through the CONT
+                if (q4w && src->op == GGML_OP_CONT && src->src[0] && ggml_are_same_shape(src, src->src[0])) { src = src->src[0]; }
                 if (concat && vroot(src) == concat && src->view_offs == 4 && src->ne[0] == 3 && src->ne[1] == NQKV && src->ne[2] == ns &&
                     gr_conv && vroot(t) == vroot(gr_conv->src[0]) && ggml_nelements(t) == CONV_N*ns && ggml_is_contiguous(t) && t->type == GGML_TYPE_F32) {
                     cpy_conv = t; m.conv_out = (float *) t->data;
