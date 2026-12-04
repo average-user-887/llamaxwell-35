@@ -3920,12 +3920,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     const int64_t HH = 2048, NQ = 8192;
                     std::vector<float> ww(HH);
                     std::vector<uint8_t> wq(ggml_nbytes(m.wqkv));
-                    CUDA_CHECK(cudaMemcpyAsync(ww.data(), m.norm_w->data, HH * sizeof(float), cudaMemcpyDeviceToHost, st));
+                    // Q4-N7: G=1 (Qwen4) feeds raw h to the qkvz GEMV (no attn_norm; m.norm_w is a 128-float placeholder)
+                    if (!m.q4) { CUDA_CHECK(cudaMemcpyAsync(ww.data(), m.norm_w->data, HH * sizeof(float), cudaMemcpyDeviceToHost, st)); }
                     CUDA_CHECK(cudaMemcpyAsync(wq.data(), m.wqkv->data,   wq.size(),          cudaMemcpyDeviceToHost, st));
                     CUDA_CHECK(cudaStreamSynchronize(st));
                     double ss2 = 0; for (int64_t k = 0; k < HH; ++k) { ss2 += (double) hh[k] * hh[k]; }
                     const double scl = 1.0 / sqrt(ss2 / HH + (double) m.eps_attn);
-                    std::vector<double> xn(HH); for (int64_t k = 0; k < HH; ++k) { xn[k] = hh[k] * scl * ww[k]; }
+                    std::vector<double> xn(HH); for (int64_t k = 0; k < HH; ++k) { xn[k] = m.q4 ? (double) hh[k] : hh[k] * scl * ww[k]; }
                     double rf = 0, rs = 0, rm = 0;
                     for (int64_t c = 0; c < NQ; ++c) {
                         const uint8_t * rowp = wq.data() + c * m.wqkv->nb[1];
