@@ -6,6 +6,7 @@
 // One persistent launch with an occupancy-sized grid and a bounded-spin grid barrier (__trap on timeout),
 // or 3 launches (GGML_CUDA_OCCAMY_3L=1). Activations stay fp32 (no q8_1 requantisation).
 #include "occamy-fused.cuh"
+#include "unary.cuh"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -99,7 +100,7 @@ __device__ __forceinline__ unsigned unpk(unsigned v) {
 }
 // EX (MOE2 tail only): the main-loop contraction fma(d0, P, d1 * Q), P/Q = fma(a, 128, -136 * sx) (from PTX+SASS), spelled out
 // so a different call site cannot contract the same expression the other way round.
-template <bool L3 = false, bool EX = false>
+template <bool L3 = false, bool EX = false, bool Q8 = false>
 __device__ __forceinline__ float dot2c(const Q9 & q, const float * xc, float2 sx) {
     const unsigned w0 = q.w[0], w1 = q.w[1], w2 = q.w[2], w3 = q.w[3], w4 = q.w[4];
     float d0 = __half2float(__ushort_as_half((unsigned short)(w0 & 0xFFFF)));
@@ -117,6 +118,13 @@ __device__ __forceinline__ float dot2c(const Q9 & q, const float * xc, float2 sx
         xl = *(const float4 *)(xc + 32 + 4 * i); xh = *(const float4 *)(xc + 48 + 4 * i);
         a1 = fmaf(nib(lo, 0), xl.x, a1); a1 = fmaf(nib(lo, 1), xl.y, a1); a1 = fmaf(nib(lo, 2), xl.z, a1); a1 = fmaf(nib(lo, 3), xl.w, a1);
         a1 = fmaf(nib(hi, 0), xh.x, a1); a1 = fmaf(nib(hi, 1), xh.y, a1); a1 = fmaf(nib(hi, 2), xh.z, a1); a1 = fmaf(nib(hi, 3), xh.w, a1);
+    }
+    if (Q8) {
+        // With integral activations the nibble FMA accumulates exactly. Remove the 128 offset
+        // before applying the half-rounded Q8_1 scale and the original-input sum correction.
+        const float dot0 = __fmaf_rn(a0, 128.f, -sx.x);
+        const float dot1 = __fmaf_rn(a1, 128.f, -sx.y);
+        return __fmaf_rn(d0, __fmaf_rn(dot0, xc[64], -8.f * xc[65]), d1 * __fmaf_rn(dot1, xc[66], -8.f * xc[67]));
     }
     if (EX) return __fmaf_rn(d0, __fmaf_rn(a0, 128.f, -__fmul_rn(sx.x, 136.f)), __fmul_rn(d1, __fmaf_rn(a1, 128.f, -__fmul_rn(sx.y, 136.f))));
     return d0 * (128.f * a0 - 136.f * sx.x) + d1 * (128.f * a1 - 136.f * sx.y);
@@ -140,18 +148,20 @@ __device__ __forceinline__ void load_norm(float * xs, float2 * sums, const float
     }
     __syncthreads();
 }
-template <int THREADS>
+template <int THREADS, bool SUMS = true>
 __device__ __forceinline__ void load_hc(float * xs, float2 * sums, const float * h) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int i = threadIdx.x; i < H; i += THREADS) {
         xs[(i >> 6) * CH + (i & 63)] = h[i];
     }
     __syncthreads();
-    for (int b = warp; b < H / 32; b += THREADS / 32) {
-        float s = wsum(xs[(b >> 1) * CH + (b & 1) * 32 + lane]);
-        if (lane == 0) ((float *)sums)[b] = s;
+    if (SUMS) {
+        for (int b = warp; b < H / 32; b += THREADS / 32) {
+            float s = wsum(xs[(b >> 1) * CH + (b & 1) * 32 + lane]);
+            if (lane == 0) ((float *)sums)[b] = s;
+        }
+        __syncthreads();
     }
-    __syncthreads();
 }
 __device__ __forceinline__ void ldA(const Layer & L, int t, int lane, float4 * w) {
     const int row = t >> 2, q = t & 3;
@@ -468,6 +478,22 @@ __device__ __forceinline__ void load_norm3(float * xs, float2 * sums, const floa
     }
     __syncthreads();
 }
+// Match quantize_q8_1. Each pair of 32-value blocks has four padding floats for its scales and input sums.
+__device__ __forceinline__ void stage_q8_block(float v, float * xs, float2 * sums, int block, int lane) {
+    const float amax = warp_reduce_max<WARP_SIZE>(fabsf(v));
+    const float sum = warp_reduce_sum<WARP_SIZE>(v);
+    const float d = amax / 127.f;
+    const float q = amax == 0.f ? 0.f : roundf(v / d);
+    const float qsum = warp_reduce_sum<WARP_SIZE>(q);
+    float * x = xs + (block >> 1) * CH;
+    x[(block & 1) * 32 + lane] = q;
+    if (lane == 0) {
+        x[64 + 2 * (block & 1)] = __half2float(__float2half(d));
+        x[65 + 2 * (block & 1)] = __half2float(__float2half(sum));
+        ((float *)sums)[block] = 128.f * qsum;
+    }
+}
+
 // one 72-uint4 chunk (a 1152 B gate or up row) per warp: lane holds uint4 lane, lane+32 and (lane < 8) lane+64
 __device__ __forceinline__ void ld72(const uint8_t * p, int lane, uint4 * v) {
     const uint4 * p4 = (const uint4 *)p;
@@ -495,7 +521,7 @@ __device__ __forceinline__ void ldD(const Layer & L, const int * sel, int r, int
     }
 }
 
-template <bool L3>
+template <bool L3, bool Q8 = false>
 __global__ void __launch_bounds__(NT3, 2) moe_v3(Params P) {
     extern __shared__ float smem[];
     __shared__ int sel[TOPK];
@@ -516,7 +542,7 @@ __global__ void __launch_bounds__(NT3, 2) moe_v3(Params P) {
         int t = gw;
         if (t < NTA) ldA(L, t, lane, cw);
         if (P.norm) { load_norm3(xs, sums, P.h, P.norm, red, P.eps); }
-        else        { load_hc<NT3>(xs, sums, P.h); }
+        else        { load_hc<NT3, !Q8>(xs, sums, P.h); }
         for (; t < NTA; t += W) {
             const int row = t >> 2, q = t & 3;
             float a = 0.f;
@@ -540,20 +566,29 @@ __global__ void __launch_bounds__(NT3, 2) moe_v3(Params P) {
         if (gw < FFS) { rowB(L, sel, gw, g, u); ld72(g, lane, cv); have = true; }
         if (warp == 0) route(s, lane, sel, selw);
         __syncthreads();
+        if (Q8) {
+            for (int b = warp; b < H / 32; b += NW3) {
+                stage_q8_block(xs[(b >> 1) * CH + (b & 1) * 32 + lane], xs, sums, b, lane);
+            }
+            __syncthreads();
+        }
         const float * xc = xs + lane * CH; const float2 sx = sums[lane];
         for (int t = gw; t < NTB; t += W) {
             if (!have) { rowB(L, sel, t, g, u); ld72(g, lane, cv); }
             st72(stg4, lane, cv);
             __syncwarp();
             ld72(u, lane, cv);
-            const float gg = wsum(dot2c<L3>(lds9(stg + lane * 9), xc, sx));
+            const float gg = wsum(dot2c<L3, false, Q8>(lds9(stg + lane * 9), xc, sx));
             __syncwarp();
             st72(stg4, lane, cv);
             __syncwarp();
             const int tn = t + W; have = tn < NTB;
             if (have) { rowB(L, sel, tn, g, u); ld72(g, lane, cv); }
-            const float uu = wsum(dot2c<L3>(lds9(stg + lane * 9), xc, sx));
-            if (lane == 0) { if (t < FFS) s->h_sh[t] = silu(gg) * uu; else s->h_exp[t - FFS] = silu(gg) * uu; }
+            const float uu = wsum(dot2c<L3, false, Q8>(lds9(stg + lane * 9), xc, sx));
+            if (lane == 0) {
+                const float act = (Q8 ? ggml_cuda_op_silu_single(gg) : silu(gg)) * uu;
+                if (t < FFS) { s->h_sh[t] = act; } else { s->h_exp[t - FFS] = act; }
+            }
             __syncwarp();
         }
     }
@@ -582,9 +617,13 @@ __global__ void __launch_bounds__(NT3, 2) moe_v3(Params P) {
 #pragma unroll
         for (int j = 0; j < NX; ++j) {
             const int i = threadIdx.x + NT3 * j;
-            xs[(i >> 6) * CH + (i & 63)] = hv[j];
-            const float sm = wsum(hv[j]);
-            if (lane == 0) ((float *)sums)[NW3 * j + warp] = sm;
+            if (Q8) {
+                stage_q8_block(hv[j], xs, sums, NW3 * j + warp, lane);
+            } else {
+                xs[(i >> 6) * CH + (i & 63)] = hv[j];
+                const float sm = wsum(hv[j]);
+                if (lane == 0) ((float *)sums)[NW3 * j + warp] = sm;
+            }
         }
         __syncthreads();
     }
@@ -594,18 +633,18 @@ __global__ void __launch_bounds__(NT3, 2) moe_v3(Params P) {
         st72(stg4, lane, cv);
         __syncwarp();
         ldD(L, sel, r, 1, lane, cv);
-        const float dA = dot2c<L3, true>(lds9(stg + lane * 9), xs + lane * CH, sums[lane]);
+        const float dA = dot2c<L3, true, Q8>(lds9(stg + lane * 9), xs + lane * CH, sums[lane]);
         __syncwarp();
         st72(stg4, lane, cv);
         __syncwarp();
         ldD(L, sel, r, 2, lane, cv);
-        const float dB = dot2c<L3, true>(lds9(stg + lane * 9), xs + (lane + 32) * CH, sums[lane + 32]);
+        const float dB = dot2c<L3, true, Q8>(lds9(stg + lane * 9), xs + (lane + 32) * CH, sums[lane + 32]);
         __syncwarp();
         if (lane < 18) stg4[lane] = cv[0];
         __syncwarp();
         if (r + W < H) ldD(L, sel, r + W, 0, lane, cv);
         float acc = __fmaf_rn(w0, dA, __fmul_rn(w1, dB));
-        if (lane < 8) acc = __fmaf_rn(gs, dot2c<L3, true>(lds9(stg + lane * 9), xs + (lane + 64) * CH, sums[lane + 64]), acc);
+        if (lane < 8) acc = __fmaf_rn(gs, dot2c<L3, true, Q8>(lds9(stg + lane * 9), xs + (lane + 64) * CH, sums[lane + 64]), acc);
         acc = wsum(acc);
         if (lane == 0) P.out[r] = P.res[r] + acc;
         __syncwarp();
@@ -624,6 +663,7 @@ struct DevState {
     int grid_dx = 0;   // co-resident grid of moe_v2<0, 3> (GGML_CUDA_MOE_DOWNX; >= that of <0, 1> / <0, 2>)
     int grid_dh[2] = { 0, 0 };
     int grid_tb = 0;   // MOE2: co-resident grid of moe_v2<0, 61> (GGML_CUDA_MOE_TAILBAL=1 with LOP3)
+    int grid_v3_q8 = 0;
     int grid_v3 = 0;   // WP4: co-resident grid of moe_v3 (512-thread blocks)
     float * v3_ref = nullptr;      // GGML_CUDA_MOE_V3_CHECK: reference output (2 rows)
     unsigned * v3_res = nullptr;   // [mismatch count, max |diff| bits]
@@ -636,6 +676,16 @@ static std::mutex g_mtx;
 static bool env_flag(const char * name) {
     const char * e = getenv(name);
     return e != nullptr && atoi(e) != 0;
+}
+
+static bool moe_v3_enabled() {
+    static const bool on = env_flag("GGML_CUDA_MOE_V3") && !env_flag("GGML_CUDA_OCCAMY_3L");
+    return on;
+}
+
+static bool moe_hc_q8_enabled() {
+    static const bool on = env_flag("GGML_CUDA_OCCAMY_MOE_HC_Q8");
+    return on;
 }
 
 static bool g_debug = env_flag("GGML_CUDA_OCCAMY_DEBUG");
@@ -691,6 +741,11 @@ static DevState & dev_state(int device) {
         int per_sm_v3 = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_v3, moe_v3<true>, NT3, SMEM3_FLOATS * sizeof(float)));
         d.grid_v3 = per_sm_v3 < 1 ? -1 : per_sm_v3 * nsm;
+        if (moe_hc_q8_enabled() && moe_v3_enabled()) {
+            int per_sm_q8 = 0;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_q8, moe_v3<true, true>, NT3, SMEM3_FLOATS * sizeof(float)));
+            d.grid_v3_q8 = per_sm_q8 * nsm;
+        }
         if (g_debug) { fprintf(stderr, "occamy-fused: device %d: MOE_V3 variant %d blocks/SM x %d thr -> grid %d, smem %zu B\n", device, per_sm_v3, NT3, d.grid_v3, SMEM3_FLOATS * sizeof(float)); }
         for (int k = 0; k < 2; ++k) {
             d.grid_dh[k] = per_sm_dh[k] < 1 ? -1 : per_sm_dh[k] * nsm;
@@ -953,6 +1008,7 @@ bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const gg
     if (!hc && (m.norm_w->buffer == nullptr || m.norm_w->buffer->buft != buft)) { reject("norm not in plain CUDA buffer"); return false; }
     DevState & d = dev_state(ctx.device);
     if (d.grid <= 0) { reject("occupancy 0"); return false; }
+    if (hc && moe_hc_q8_enabled() && d.grid_v3_q8 <= 0) { reject("HC Q8_1 needs a co-resident MoE v3 grid"); return false; }
     if (g_debug) {
         static bool once = false;
         if (!once) { once = true; fprintf(stderr, "occamy-fused: fused MoE window %d..%d (%d nodes) %s -> %s\n", i, end, n, first->name, out->name); }
@@ -968,12 +1024,12 @@ static void moe_launch_v2(ggml_backend_cuda_context & ctx, const ggml_cuda_occam
 // GGML_CUDA_MOE_V3_CHECK=N: on the first N launches also run the moe_v2 dispatch (same env) into a scratch row first,
 // then moe_v3 into the real output, and print the count of bitwise-different floats (expected 0) and max |diff|.
 void ggml_cuda_occamy_moe_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_moe_match & m, float * out_override, int row) {
-    static const bool v3 = env_flag("GGML_CUDA_MOE_V3") && !env_flag("GGML_CUDA_OCCAMY_3L");
     static int v3_check = getenv("GGML_CUDA_MOE_V3_CHECK") ? atoi(getenv("GGML_CUDA_MOE_V3_CHECK")) : 0;
     DevState & d = dev_state(ctx.device);
-    if (!v3 || d.grid_v3 <= 0) { moe_launch_v2(ctx, m, out_override, row); return; }
+    const bool q8 = m.hc && moe_hc_q8_enabled();
+    if (!moe_v3_enabled() || (q8 ? d.grid_v3_q8 : d.grid_v3) <= 0) { moe_launch_v2(ctx, m, out_override, row); return; }
     cudaStream_t st = ctx.stream();
-    const bool chk = v3_check > 0;
+    const bool chk = !q8 && v3_check > 0;
     if (chk) {
         --v3_check;
         if (d.v3_ref == nullptr) {
@@ -998,12 +1054,16 @@ void ggml_cuda_occamy_moe_launch(ggml_backend_cuda_context & ctx, const ggml_cud
     P.out  = (out_override ? out_override : (float *) m.out->data) + (size_t) row * H;
     P.s    = d.scratch;
     P.eps  = m.eps;
-    moe_v3<true><<<d.grid_v3, NT3, SMEM3_FLOATS * sizeof(float), st>>>(P);
+    if (q8) {
+        moe_v3<true, true><<<d.grid_v3_q8, NT3, SMEM3_FLOATS * sizeof(float), st>>>(P);
+    } else {
+        moe_v3<true><<<d.grid_v3, NT3, SMEM3_FLOATS * sizeof(float), st>>>(P);
+    }
     CUDA_CHECK(cudaGetLastError());
     if (g_debug) {
         static unsigned long long n_v3 = 0;
         ++n_v3;
-        if ((n_v3 & (n_v3 - 1)) == 0) { fprintf(stderr, "occamy-fused: MOE_V3 launches %llu\n", n_v3); }
+        if ((n_v3 & (n_v3 - 1)) == 0) { fprintf(stderr, "occamy-fused: MOE_V3%s launches %llu\n", q8 ? " HC_Q8" : "", n_v3); }
     }
     if (chk) {
         unsigned res[2];
