@@ -31,3 +31,18 @@ A staged CUDA replay compared the first-decode layer-4 FFN using the same per-no
 [Stage metrics](layer4-evidence.json) list the measured maxima. The change enters the Q4_0 dot product through the input-sum correction `-8 * d4[42] * delta_sum`, where `d4[42]` is the row's weight-block scale. An independent CPU reconstruction using the fixture's exact weights and that single-sum correction produced −4.64018e-4 at index 1157 and a worst elementwise reconstruction error of 1.27e-6 against the observed GPU delta. This explains the measured layer-4 amplification on this input pair. The source of the earlier trajectory difference remains open.
 
 The [layer-4 diagnostic overlay](layer4-diagnostic.patch) applies after the cumulative source patch. Its CUDA module SHA-256 was `2fddf5c8dd107839f55574c5dbce10cd2c1330b9a3021b1cad33abb9551c9332`. Patch SHA-256 is `9fc66f928579f09b9cd720e87bae0ba20101912b0fc024176e4b12e2741823af`. Use both HC switches at 1, set `GGML_CUDA_OCCAMY_CHECK=80`, `GGML_CUDA_OCCAMY_HC_CHECK_DISPATCH=1` and `GGML_CUDA_OCCAMY_HC_CROSS_SNAPSHOT=44`, and generate two tokens for the short fixture. Set `GGML_CUDA_OCCAMY_HC_CHECK_KEEP_FUSED=1` in the fused trajectory only, and leave the variable unset in the stock trajectory. The overlay executes per-node CUDA for the layer-4 reference and dumps intermediate activations for local comparison. Keep these experimental runs separate from timed runs.
+
+Using captured Q8 bytes and the down-projection weights, a separate CPU decomposition reconstructed the GPU difference across the output with 2.65e-8 maximum residual. At index 1157, the code, scale, sum and routing contributions were −4.711270e-4, +2.034555e-5, −1.280641e-5 and −5.435774e-9, respectively.
+
+## Final-layer-only parity experiment
+
+The independent [router-filter patch](final-layer-experiment.patch) applies after the cumulative source patch. With the two HC switches at 1, set `GGML_CUDA_OCCAMY_MOE_HC_ONLY_ROUTER=ffn_moe_logits-39` to fuse the final routed FFN only. Patch SHA-256 is `f6c79716c5dcb06c5c8accc9af45110aa7e22b4f3e4a75f25707ea61deb76247`.
+
+Both candidate runs matched all 64 generated token IDs and the full response text from their respective unfused controls. The HC_Q8 launch counter reached 128. Full HC fusion diverged at positions 16 and 56 on the same fixtures.
+
+| Input | Unfused tok/s | Full HC Q8 tok/s | Final-layer-only tok/s |
+|---|---:|---:|---:|
+| 23 tokens | 38.17 | 42.09 | 38.37 |
+| 2,938 tokens | 37.01 | 40.55 | 37.67 |
+
+Each entry is one observation. The final-layer-only candidate passed these two greedy parity checks. Its speed benefit and broader parity remain unestablished.

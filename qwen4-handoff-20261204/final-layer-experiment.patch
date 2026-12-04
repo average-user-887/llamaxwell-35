@@ -1,0 +1,25 @@
+diff --git a/ggml/src/ggml-cuda/occamy-fused.cu b/ggml/src/ggml-cuda/occamy-fused.cu
+index bd00545..de04126 100644
+--- a/ggml/src/ggml-cuda/occamy-fused.cu
++++ b/ggml/src/ggml-cuda/occamy-fused.cu
+@@ -843,6 +843,8 @@ bool ggml_cuda_occamy_moe_match_window(ggml_backend_cuda_context & ctx, const gg
+     const bool hc = first->op == GGML_OP_MUL_MAT && ggml_cuda_occamy_moe_hc_enabled() &&
+                     first->src[1] && first->src[1]->op == GGML_OP_DSV4_HC_PRE && is_f32_mat(first->src[0], H, NE);
+     if (!hc && first->op != GGML_OP_RMS_NORM) { return false; }
++    static const char * hc_router = getenv("GGML_CUDA_OCCAMY_MOE_HC_ONLY_ROUTER");
++    if (hc && hc_router && strcmp(first->name, hc_router) != 0) { return false; }
+     const ggml_tensor * h = first->src[hc ? 1 : 0];
+     const int64_t nt = ggml_nrows(h);
+     if (h->type != GGML_TYPE_F32 || h->ne[0] != H || !(nt == 1 || (!hc && nt == 2 && ggml_cuda_occamy_n2split())) ||
+diff --git a/ggml/src/ggml-cuda/occamy-fused.cuh b/ggml/src/ggml-cuda/occamy-fused.cuh
+index 0d5b0b3..dd32f4f 100644
+--- a/ggml/src/ggml-cuda/occamy-fused.cuh
++++ b/ggml/src/ggml-cuda/occamy-fused.cuh
+@@ -5,6 +5,7 @@
+ //   GGML_CUDA_OCCAMY_DEBUG=1  log the first fused window and the first reason a candidate window was rejected
+ //   GGML_CUDA_OCCAMY_MOE_HC=1 enables the HC pre-mixed input and HC_POST consumer pattern
+ //   GGML_CUDA_OCCAMY_MOE_HC_Q8=1 (with HC and MOE_V3) matches unfused Q8_1 activation quantization
++//   GGML_CUDA_OCCAMY_MOE_HC_ONLY_ROUTER filters HC fusion by exact router tensor name
+ //   GGML_CUDA_OCCAMY_CHECK=N  on the first N fused windows also run the unfused path and print max abs/rel diff
+ //   GGML_CUDA_MOE_V3=1        WP4 occupancy rework (512-thr blocks, 32 warps/SM), bit-identical target to moe_v2<0, 61>
+ //   GGML_CUDA_MOE_V3_CHECK=N  with MOE_V3: first N launches also run the moe_v2 dispatch and print the bitwise-diff count
