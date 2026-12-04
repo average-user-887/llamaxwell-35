@@ -413,6 +413,14 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A) {
         // for MoE, mmq is faster even without native dp4a
         // TODO: check if cards older than pascal might benefit from this as well
+        // GGML_CUDA_MOE_KQ_BLAS_SM52=N (Q4-C3, default off): MoE weights without an XMAD MMQ path (anything but
+        // Q4_0/Q8_0, e.g. the K-quants of UD-Q4_K_M) take the per-expert dequant+cuBLAS path once ne11 >= N tokens
+        if (n_experts > 0 && type != GGML_TYPE_Q4_0 && type != GGML_TYPE_Q8_0) {
+            static const int64_t kq_blas = [] { const char * e = getenv("GGML_CUDA_MOE_KQ_BLAS_SM52"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
+            if (kq_blas > 0 && ne11 >= kq_blas) {
+                return false;
+            }
+        }
         return n_experts > 0; // local patch 20261012: admit Maxwell (sm52) to MoE MMQ
     }
 
