@@ -1,0 +1,148 @@
+{
+  "experiment": "first-decode-layer-4",
+  "provenance": "CUDA per-node replay on each trajectory input, absolute and normalized maxima",
+  "stages": {
+    "Q8-input": {
+      "scale": {
+        "count": 0
+      },
+      "sum": {
+        "count": 1
+      },
+      "qs": {
+        "count": 0
+      }
+    },
+    "ffn_moe_logits-4": {
+      "width": 256,
+      "max_abs": 9.5367431640625E-7,
+      "norm": 1.4637771528214216E-7,
+      "idx": 14,
+      "stock_top8_9_gap": 0.015513420104980469,
+      "fused_top8_9_gap": 0.015512943267822266
+    },
+    "ffn_moe_probs-4": {
+      "width": 256,
+      "max_abs": 5.587935447692871E-9,
+      "norm": 2.0114214294153498E-7,
+      "idx": 167
+    },
+    "ffn_moe_argsort-4": {
+      "different_top9": 0,
+      "stock_and_fused_top9_identical": true
+    },
+    "ffn_moe_weights_norm-4": {
+      "width": 8,
+      "max_abs": 7.450580596923828E-8,
+      "norm": 3.195526119270653E-7,
+      "idx": 0
+    },
+    "ffn_moe_gate-4": {
+      "width": 4096,
+      "max_abs": 0.0003180503845214844,
+      "norm": 0.00007181675755418837,
+      "idx": 1189
+    },
+    "ffn_moe_up-4": {
+      "width": 4096,
+      "max_abs": 0.00022971630096435547,
+      "norm": 0.00008939552935771644,
+      "idx": 1386
+    },
+    "ffn_moe_swiglu-4": {
+      "width": 4096,
+      "max_abs": 0.0001266002655029297,
+      "norm": 0.00013854875578545034,
+      "idx": 1080
+    },
+    "Q8-routed-glu": {
+      "scale": {
+        "count": 22
+      },
+      "sum": {
+        "count": 61
+      },
+      "qs": {
+        "count": 31
+      }
+    },
+    "ffn_gate-4": {
+      "width": 512,
+      "max_abs": 0.00020694732666015625,
+      "norm": 0.00009920024604070932,
+      "idx": 363
+    },
+    "ffn_up-4": {
+      "width": 512,
+      "max_abs": 0.00022411346435546875,
+      "norm": 0.00010816440772032365,
+      "idx": 504
+    },
+    "ffn_swiglu-4": {
+      "width": 512,
+      "max_abs": 0.00018715858459472656,
+      "norm": 0.00007885555532993749,
+      "idx": 494
+    },
+    "Q8-shared-glu": {
+      "scale": {
+        "count": 4
+      },
+      "sum": {
+        "count": 3
+      },
+      "qs": {
+        "count": 4
+      }
+    },
+    "ffn_moe_down-4": {
+      "width": 16384,
+      "max_abs": 0.0011774003505706787,
+      "norm": 0.0028883793856948614,
+      "idx": 2097
+    },
+    "ffn_moe_out-4": {
+      "width": 2048,
+      "max_abs": 0.00036051508504897356,
+      "norm": 0.0016806351486593485,
+      "idx": 914
+    },
+    "ffn_shexp-4": {
+      "width": 2048,
+      "max_abs": 0.003603637218475342,
+      "norm": 0.00286289700306952,
+      "idx": 1157
+    },
+    "shared_expert_gate-4": {
+      "width": 1,
+      "max_abs": 0.0,
+      "norm": 0.0,
+      "idx": 0
+    },
+    "ffn_shexp_gated-4": {
+      "width": 2048,
+      "max_abs": 0.000424802303314209,
+      "norm": 0.0028628804720938206,
+      "idx": 1157
+    },
+    "ffn_out-4": {
+      "width": 2048,
+      "max_abs": 0.0004635825753211975,
+      "norm": 0.002080647274851799,
+      "idx": 1157
+    }
+  },
+  "input_q8_half_sum": {
+    "block_zero_based": 42,
+    "stock": 1.7919921875,
+    "fused_trajectory": 1.791015625
+  },
+  "cpu_reconstruction_summary": {
+    "gate_and_up_rows": 9216,
+    "gate_and_up_max_residual": 2.98E-7,
+    "ffn_output_index": 1157,
+    "reconstructed_output_delta": -0.000464018,
+    "observed_output_delta": -0.0004635825753211975,
+    "output_max_residual": 0.00000127
+  }
+}
