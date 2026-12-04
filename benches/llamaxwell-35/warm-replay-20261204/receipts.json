@@ -1,0 +1,44 @@
+{
+  "schema": "archived-warm-replay-v1",
+  "device": ["Quadro M6000 24 GB"],
+  "model": "Occamy 35B-A3B Q4_0-headq40b MTP",
+  "runtime_manifest": "profiles.json",
+  "launch": {"context_capacity": 84224, "slots": 1, "batch": 2048, "ubatch": 1024, "mtp_depth": 1, "profile": "R3 Q8C with F16 K/V"},
+  "benchmarks_rerun_for_release": false,
+  "trials": [
+    {
+      "profile": "4015-warm", "type": "archived shipped-to-tuned",
+      "positions": 54614, "cached": 49581, "fresh": 5033, "visible_bytes_equal": 166,
+      "completion_tokens": 32, "mtp_accepted": 16, "mtp_offered": 16, "stop": "stop",
+      "ordered_generated_ids": null,
+      "shipped": {"prefill_tok_s": 254.115, "generation_tok_s": 98.969, "ttft_s": 19.878, "wall_s": 20.194},
+      "candidate": {"prefill_tok_s": 267.193, "generation_tok_s": 98.959, "ttft_s": 18.908, "wall_s": 19.224}
+    },
+    {
+      "profile": "f841-vector", "type": "same CUDA library, ON then OFF",
+      "positions": 54614, "cached": 49581, "fresh": 5033, "visible_bytes_equal": 166,
+      "completion_tokens": 32, "mtp_accepted": 16, "mtp_offered": 16, "stop": "stop",
+      "ordered_generated_ids": null,
+      "off": {"prefill_tok_s": 265.844, "generation_tok_s": 99.503, "ttft_s": 19.003395, "wall_s": 19.317398},
+      "on": {"prefill_tok_s": 268.195, "generation_tok_s": 99.136, "ttft_s": 18.837593, "wall_s": 19.152709},
+      "dispatch": "Four N1024 vector hits. Stock N891 tail. One run per arm with unequal load times."
+    },
+    {
+      "profile": "4015-warm", "type": "one observation per whole build in separate leases",
+      "positions": 52715, "cached": 49581, "fresh": 3134, "visible_bytes_equal": 518,
+      "completion_tokens": 102, "mtp_accepted": 51, "mtp_offered": 51, "stop": "stop",
+      "ordered_generated_ids": null,
+      "shipped": {"prefill_tok_s": 246.317, "generation_tok_s": 100.062, "ttft_s": 12.807, "wall_s": 13.884},
+      "candidate": {"prefill_tok_s": 260.495, "generation_tok_s": 104.071, "ttft_s": 12.105, "wall_s": 13.082}
+    }
+  ],
+  "held": {
+    "r54784_fixed_stride_generation_tok_s": {"off": 99.312, "on": 97.217},
+    "disposition": "Failed the native throughput screen and stayed off."
+  },
+  "provenance": {
+    "operator": "Owner-authorized local campaign. Individual lab identities withheld.",
+    "implementation_and_benchmarks": "Codex campaign workers. Exact executor version for the selected 35B captures unknown in the archived receipts.",
+    "publication": "OpenAI Codex prepared the sanitized archive and static checks. Independent release review is pending."
+  }
+}

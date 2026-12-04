@@ -1,0 +1,86 @@
+--- a/fattn-occamy-sparse.cuh
++++ b/fattn-occamy-sparse.cuh
+@@ -1099,17 +1099,28 @@
+     }
+ };
+ 
+-constexpr int q2_generic_witness_width = 20736;
++constexpr int q2_generic_witness_widths[] = {20736, 33280, 33536, 33792};
++constexpr int q2_generic_witness_count = sizeof(q2_generic_witness_widths)/sizeof(q2_generic_witness_widths[0]);
++
++static inline int q2_generic_witness_index(int width) {
++    for (int i = 0; i < q2_generic_witness_count; ++i) {
++        if (width == q2_generic_witness_widths[i]) return i;
++    }
++    return -1;
++}
+ 
+ struct ofa_sparse_q2_generic_witness {
+-    std::atomic<unsigned long long> calls[3]{};
++    std::atomic<unsigned long long> calls[q2_generic_witness_count][3]{};
+ 
+     ~ofa_sparse_q2_generic_witness() {
+-        for (int scope = 0; scope < 3; ++scope) {
+-            const auto count = calls[scope].load(std::memory_order_relaxed);
+-            if (count != 0) {
+-                fprintf(stderr, "q2_r2_generic_range_summary width=%d capture=%s host_calls=%llu\n",
+-                        q2_generic_witness_width, scope == 0 ? "none" : scope == 1 ? "active" : "invalidated", count);
++        for (int i = 0; i < q2_generic_witness_count; ++i) {
++            for (int scope = 0; scope < 3; ++scope) {
++                const auto count = calls[i][scope].load(std::memory_order_relaxed);
++                if (count != 0) {
++                    fprintf(stderr, "q2_r2_generic_range_summary width=%d capture=%s host_calls=%llu\n",
++                            q2_generic_witness_widths[i],
++                            scope == 0 ? "none" : scope == 1 ? "active" : "invalidated", count);
++                }
+             }
+         }
+     }
+@@ -1213,7 +1224,7 @@
+     int late_24k_width_index = -1;
+     bool late_24k_chain = false;
+     bool generic_range_chain = false;
+-    bool generic_range_witness = false;
++    int generic_range_witness = -1;
+     if (revision2) {
+         if (profile) CUDA_CHECK(cudaEventRecord(events[4], stream));
+         if (tile4) {
+@@ -1383,10 +1394,11 @@
+                 }();
+                 // This branch already excludes the explicitly selected TOP16 routes.
+                 // Keep the remaining existing selector and compute choices ahead of this fallback.
+-                if ((generic_range_setting == 1 || (generic_range_setting == 0 && n_kv == q2_generic_witness_width)) &&
++                const int witness_index = generic_range_setting >= 0 ? q2_generic_witness_index(n_kv) : -1;
++                if ((generic_range_setting == 1 || witness_index >= 0) &&
+                         !tile4 && !midstride && !stride_q2 && !top16_tail && !fixed_stride_tail &&
+                         !fixed_stride_8960 && !late_12k_chain && !late_24k_chain && n_kv != 24832 &&
+-                        n_kv >= 8448 && n_kv <= 25600 && n_kv % OFS_BLOCK == 0 &&
++                        n_kv >= 8448 && n_kv <= 49920 && n_kv % OFS_BLOCK == 0 &&
+                         n_blocks > OFS_RECENT/OFS_BLOCK && n_blocks <= OFS_MAX_BLOCKS && nplans == 4 &&
+                         top16_generic_shape && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+                         device.cc == 520 && device.nsm == 24 && device.physical_share_count == 1 &&
+@@ -1401,7 +1413,7 @@
+                         return strcmp(props.name, "Quadro M6000 24GB") == 0;
+                     }();
+                     generic_range_chain = is_m6000_generic && generic_range_setting == 1;
+-                    generic_range_witness = is_m6000_generic && n_kv == q2_generic_witness_width;
++                    generic_range_witness = is_m6000_generic ? witness_index : -1;
+                 }
+             }
+             if (top16_tail || late_12k_chain || late_24k_chain || generic_range_chain) {
+@@ -1526,13 +1538,13 @@
+         }
+     }
+     if constexpr (NQ == 2) {
+-        if (generic_range_witness) {
++        if (generic_range_witness >= 0) {
+             static ofa_sparse_q2_generic_witness dispatch;
+             cudaStreamCaptureStatus capture;
+             CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+             const int scope = capture == cudaStreamCaptureStatusNone ? 0 :
+                               capture == cudaStreamCaptureStatusActive ? 1 : 2;
+-            if (dispatch.calls[scope].fetch_add(1, std::memory_order_relaxed) == 0) {
++            if (dispatch.calls[generic_range_witness][scope].fetch_add(1, std::memory_order_relaxed) == 0) {
+                 fprintf(stderr, "q2_r2_generic_range_dispatch scan=generic selector=%s compute=%s width=%d nq=%d kv_heads=%d plans=%d blocks=%d k_type=f16 v_type=f16 k_token_bytes=%zu v_token_bytes=%zu k_head_bytes=%zu v_head_bytes=%zu splits=%d blocks_per_sm=%d sm=%d cc=520 grid=%dx%d threads=%d capture=%s\n",
+                         generic_range_chain ? "top16" : "generic", generic_range_chain ? "fixed1024" : "generic",
+                         n_kv, NQ, nkvh, nplans, n_blocks, p.nbk1, p.nbv1, p.nbk2, p.nbv2, nsplit,

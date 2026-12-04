@@ -1,0 +1,92 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1692,6 +1692,72 @@
+     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
+ };
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++__attribute__((visibility("hidden"))) void ggml_cuda_r3_q4_0_f32_vector_launch(
++        const void * input, float * output, int blocks, cudaStream_t stream);
++
++static bool ggml_cuda_try_r3_q4_0_f32_vector(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * weight, const ggml_tensor * activation, const ggml_tensor * dst,
++        float * expanded, cudaStream_t stream) {
++    static const bool enabled = [] {
++        const char * value = getenv("GGML_CUDA_R3_DENSE_Q4_F32_VECTOR_SM52");
++        return value != nullptr && strcmp(value, "1") == 0;
++    }();
++    if (!enabled || weight->type != GGML_TYPE_Q4_0 || activation->type != GGML_TYPE_F32 ||
++            dst->op != GGML_OP_MUL_MAT || !ggml_is_contiguous(weight) ||
++            weight->ne[2] != 1 || weight->ne[3] != 1 || activation->ne[2] != 1 ||
++            activation->ne[3] != 1 || (activation->ne[1] != 1024 && activation->ne[1] != 1020) ||
++            reinterpret_cast<uintptr_t>(weight->data) % 2 != 0 ||
++            reinterpret_cast<uintptr_t>(expanded) % alignof(float4) != 0) {
++        return false;
++    }
++
++    constexpr int shapes[][2] = {{2048, 8192}, {2048, 4096}, {4096, 2048}, {512, 2048}};
++    int shape = 0;
++    while (shape < 4 && (weight->ne[0] != shapes[shape][0] || weight->ne[1] != shapes[shape][1])) {
++        ++shape;
++    }
++    const auto & device = ggml_cuda_info().devices[ctx.device];
++    if (shape == 4 || device.cc != 520 || device.nsm != 24) {
++        return false;
++    }
++
++    static thread_local int checked_physical_device = -1;
++    static thread_local bool is_m6000 = false;
++    if (checked_physical_device != device.physical_device) {
++        constexpr unsigned char uuid[] = {
++            0x68, 0x4f, 0x5e, 0x72, 0xce, 0x85, 0x7b, 0x4f,
++            0xe4, 0xf6, 0x2d, 0xdd, 0xdd, 0xd6, 0xe6, 0x0e,
++        };
++        cudaDeviceProp property{};
++        is_m6000 = cudaGetDeviceProperties(&property, device.physical_device) == cudaSuccess &&
++            property.major == 5 && property.minor == 2 && property.multiProcessorCount == 24 &&
++            memcmp(property.uuid.bytes, uuid, sizeof(uuid)) == 0;
++        checked_physical_device = device.physical_device;
++    }
++    if (!is_m6000) {
++        return false;
++    }
++
++    const int blocks = ggml_nelements(weight) / QK4_0;
++    ggml_cuda_r3_q4_0_f32_vector_launch(weight->data, expanded, blocks, stream);
++
++    static const bool witness = [] {
++        const char * value = getenv("GGML_CUDA_R3_DENSE_Q4_F32_VECTOR_WITNESS");
++        return value != nullptr && strcmp(value, "1") == 0;
++    }();
++    if (witness) {
++        static std::atomic<unsigned> seen{};
++        const unsigned bit = 1u << (2 * shape + (activation->ne[1] == 1020));
++        if ((seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
++            GGML_LOG_INFO("r3_dense_q4_f32_vector: K%d M%d N%d tensor=%s blocks=%d\n",
++                shapes[shape][0], shapes[shape][1], int(activation->ne[1]), weight->name, blocks);
++        }
++    }
++    return true;
++}
++#endif
++
+ template<ggml_type compute_type>
+ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     using traits = batched_mul_mat_traits<compute_type>;
+@@ -1739,7 +1805,15 @@
+         if (ggml_is_contiguously_allocated(src0)) {
+             const auto convert_func = traits::convert(src0->type);
+             GGML_ASSERT(convert_func != nullptr);
+-            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
++            bool converted = false;
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++            if constexpr (compute_type == GGML_TYPE_F32) {
++                converted = ggml_cuda_try_r3_q4_0_f32_vector(ctx, src0, src1, dst, src0_alloc.get(), main_stream);
++            }
++#endif
++            if (!converted) {
++                convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
++            }
+             const size_t src0_bs = ggml_blck_size(src0->type);
+             s01 *= src0_bs;
+             s02 *= src0_bs;
