@@ -904,8 +904,14 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     std::sort(win, win + n);
     auto in_win = [&](const ggml_tensor * t) { return std::binary_search(win, win + n, t); };
 
+    // Q4-N7: in the Qwen4 graph the conv-state gather (build_rs: GET_ROWS of cache_r) is expanded before the qkvz MUL_MAT
+    // window head, so concat(conv_state, qkv^T) reads it from outside the window. It is a pure gather of a state leaf that
+    // has already run (as has its in-place state_zero scale); the fused kernel reads conv_base/s_copy directly, so it is
+    // accepted as the window's conv gather (pre_gr) instead of an external computed input. Qwen3.6 windows never take this.
+    const ggml_tensor * pre_gr = nullptr;
     for (int j = 0; j < n; ++j) {
         const ggml_tensor * t = cgraph->nodes[i + j];
+        cur = i + j;
         if (t->flags & GGML_TENSOR_FLAG_OUTPUT) { return rej("window node flagged as output"); }
         switch (t->op) {
             case GGML_OP_RMS_NORM: case GGML_OP_MUL: case GGML_OP_MUL_MAT: case GGML_OP_ADD: case GGML_OP_UNARY:
@@ -924,6 +930,8 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
                 continue;
             }
             if (in_win(r)) { continue; }   // view of a window member created outside the window order (not expected)
+            if (q4w && t->op == GGML_OP_CONCAT && k == 0 && r->op == GGML_OP_GET_ROWS && r->ne[0] == CONV_N && r->ne[1] >= ns &&
+                (!pre_gr || pre_gr == r)) { pre_gr = r; continue; }
             return rej("external computed input inside window");
         }
     }
@@ -955,9 +963,11 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     const ggml_tensor * rms_q = nullptr, * rms_k = nullptr, * rms_g = nullptr, * sc_q = nullptr, * sc_k = nullptr;
     const ggml_tensor * mul_norm = nullptr, * mul_z = nullptr, * cpy_conv = nullptr, * cpy_ssm = nullptr;
     int n_ab = 0;
-    for (int j = q4w ? 0 : 1; j < n; ++j) {
-        const ggml_tensor * t = cgraph->nodes[i + j];
-        cur = i + j;
+    for (int j = q4w ? -1 : 1; j < n; ++j) {
+        const ggml_tensor * t = j < 0 ? pre_gr : cgraph->nodes[i + j];   // Q4-N7: j == -1 is the pre-window conv gather
+        if (!t) { continue; }
+        cur = j < 0 ? i : i + j;
+        if (j < 0 && t->op != GGML_OP_GET_ROWS) { return rej("q4: pre-window conv gather"); }
         switch (t->op) {
             case GGML_OP_MUL_MAT: {
                 const ggml_tensor * w = t->src[0];
@@ -1116,6 +1126,13 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     if (d.grid <= 0) { return rej("occupancy 0"); }
     if(ns==2 && g_debug) { static bool once=false;if(!once){fprintf(stderr,"occamy-state-direct: matched two-sequence window, n_rs=2\n");once=true;} }
     g_engaged++;
+    if (q4w && g_debug) {   // Q4-N7: one line per distinct fused window (graph size, start node) -> fire count per graph
+        static std::set<std::pair<int, int>> fired;
+        if (fired.size() < 512 && fired.insert({ cgraph->n_nodes, i }).second) {
+            fprintf(stderr, "occamy-gdn-q4: fused window g%d %d..%d (%d nodes) %s -> %s pre_gr=%d\n", cgraph->n_nodes, i, end, n,
+                    norm->name, out->name, pre_gr ? 1 : 0);
+        }
+    }
     if (g_debug && ns==1 && (g_engaged == 1 || g_engaged % 3000 == 0)) {
         fprintf(stderr, "occamy-gdn: fused GDN window %d..%d (%d nodes) %s -> %s; engaged %ld, GDN windows rejected %ld\n",
                 i, end, n, norm->name, out->name, g_engaged, g_rejected_gdn);
