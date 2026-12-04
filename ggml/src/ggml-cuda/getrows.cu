@@ -101,6 +101,31 @@ static __global__ void k_get_rows_float(
     }
 }
 
+// GGML_CUDA_GETROWS_SMALL=1 (Q4-C3, default off): rows of <= 32 elements (QSA top_score/sel_idx, MoE weights) get
+// one thread per element instead of one 256-thread block per row. Pure copy/cast: bit-identical output.
+template<typename src0_t, typename dst_t>
+static __global__ void k_get_rows_float_small(
+        const src0_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
+        const int ne00, const int64_t ne10, const int64_t ne11, const int64_t n_total,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    const int64_t t = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (t >= n_total) {
+        return;
+    }
+    const int64_t i00 = t % ne00;
+    int64_t r = t / ne00;
+    const int64_t i10 = r % ne10; r /= ne10;
+    const int64_t i11 = r % ne11;
+    const int64_t i12 = r / ne11;
+    const int i01 = src1_ptr[i10*s10 + i11*s11 + i12*s12];
+    const src0_t * src0_row = (const src0_t *)((const char *) src0_ptr + i01*nb01 + i11*nb02 + i12*nb03);
+    dst_ptr[i10*s1 + i11*s2 + i12*s3 + i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
+}
+
 template<typename dst_t>
 static __global__ void k_get_rows_float_vec(
         const dst_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
@@ -253,6 +278,18 @@ static void get_rows_cuda_float(
     GGML_ASSERT(ne12 > 0);
     GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
     const uint3 ne12_fdv = init_fastdiv_values(ne12);
+
+    static const bool small_rows = [] { const char * e = getenv("GGML_CUDA_GETROWS_SMALL"); return e && atoi(e) != 0; }();
+    if (small_rows && ne00 <= 32) {
+        const int64_t n_total = ne00*ne10*ne11*ne12;
+        const int64_t n_blocks = (n_total + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
+        if (n_total > 0 && n_blocks <= INT32_MAX) {
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{dim3((unsigned) n_blocks, 1, 1), block_dims, 0, stream};
+            ggml_cuda_kernel_launch(k_get_rows_float_small<src0_t, dst_t>, launch_params,
+                src0_d, src1_d, dst_d, (int) ne00, ne10, ne11, n_total, s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
+            return;
+        }
+    }
 
     if constexpr (std::is_same<src0_t, dst_t>::value) {
         constexpr int VEC = 16 / sizeof(dst_t);

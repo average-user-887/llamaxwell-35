@@ -4953,7 +4953,8 @@ struct ggml_cuda_op_prof {
     std::vector<const ggml_tensor *> nodes;
     std::map<std::string, std::pair<double, int>> acc;
     double wall = 0.0; int graphs = 0; int64_t toks = 0;
-    static bool on() { static const bool v = getenv("GGML_CUDA_OP_PROF") && atoi(getenv("GGML_CUDA_OP_PROF")); return v; }
+    static int mode() { static const int v = getenv("GGML_CUDA_OP_PROF") ? atoi(getenv("GGML_CUDA_OP_PROF")) : 0; return v; }
+    static bool on() { return mode() != 0; }
     void begin() { nodes.clear(); }
     void mark(cudaStream_t s, const ggml_tensor * n) {
         if (nodes.size() >= ev.size()) { cudaEvent_t e; CUDA_CHECK(cudaEventCreate(&e)); ev.push_back(e); }
@@ -4979,20 +4980,22 @@ struct ggml_cuda_op_prof {
         int64_t t = 0;
         for (int i = 0; i < g->n_nodes; ++i) { const ggml_tensor * n = g->nodes[i];
             if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && n->src[1]) t = std::max<int64_t>(t, n->src[1]->ne[1] * (n->op == GGML_OP_MUL_MAT_ID ? 1 : n->src[1]->ne[2])); }
-        if (t < 64) { if (graphs > 0) report(); return; }
+        // mode 1: prefill graphs, report at the next decode graph; mode 2: decode graphs, report every 64
+        if (mode() == 2) { if (t >= 64) { return; } } else if (t < 64) { if (graphs > 0) report(); return; }
         float ms = 0.0f;
         for (size_t k = 0; k + 1 < nodes.size(); ++k) {
             CUDA_CHECK(cudaEventElapsedTime(&ms, ev[k], ev[k + 1]));
             auto & a = acc[key(nodes[k])]; a.first += ms; a.second++;
         }
         CUDA_CHECK(cudaEventElapsedTime(&ms, ev[0], ev[nodes.size() - 1])); wall += ms; graphs++; toks += t;
+        if (mode() == 2 && graphs >= 64) { report(); }
     }
     void report() {
         std::vector<std::pair<std::string, std::pair<double, int>>> v(acc.begin(), acc.end());
         std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
         std::map<std::string, double> byop;
         for (auto & e : v) byop[e.first.substr(0, e.first.find(' '))] += e.second.first;
-        fprintf(stderr, "op_prof: prefill graphs=%d max_ntok_sum=%lld gpu_ms=%.1f\n", graphs, (long long) toks, wall);
+        fprintf(stderr, "op_prof: %s graphs=%d max_ntok_sum=%lld gpu_ms=%.1f\n", mode() == 2 ? "decode" : "prefill", graphs, (long long) toks, wall);
         std::vector<std::pair<std::string, double>> o(byop.begin(), byop.end());
         std::sort(o.begin(), o.end(), [](const auto & a, const auto & b) { return a.second > b.second; });
         for (auto & e : o) if (e.second > 0.002 * wall) fprintf(stderr, "op_prof: OP %-22s %8.1f ms %5.1f%%\n", e.first.c_str(), e.second, 100.0 * e.second / wall);
