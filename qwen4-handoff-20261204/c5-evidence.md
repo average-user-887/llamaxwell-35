@@ -38,6 +38,8 @@ Using captured Q8 bytes and the down-projection weights, a separate CPU decompos
 
 The independent [router-filter patch](final-layer-experiment.patch) applies after the cumulative source patch. With the two HC switches at 1, set `GGML_CUDA_OCCAMY_MOE_HC_ONLY_ROUTER=ffn_moe_logits-39` to fuse the final routed FFN only. Patch SHA-256 is `f6c79716c5dcb06c5c8accc9af45110aa7e22b4f3e4a75f25707ea61deb76247`.
 
+Tested source `5ad473354a6f46834a213532ef65cabb1b783145` is based on `ce3f4d9`. The tested CUDA module SHA-256 was `02e99fbf2c7702e186811d0bde285377b7ce35d1214923bfc05e2dfa14338260`.
+
 Both candidate runs matched all 64 generated token IDs and the full response text from their respective unfused controls. The HC_Q8 launch counter reached 128. Full HC fusion diverged at positions 16 and 56 on the same fixtures.
 
 | Input | Unfused tok/s | Full HC Q8 tok/s | Final-layer-only tok/s |
