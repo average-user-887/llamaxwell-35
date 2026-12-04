@@ -60,6 +60,8 @@ struct Params {
 };
 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + __expf(-x)); }
+// Q4-O1: phase-C output gate. G=0 silu(z) (Qwen3.6, default, unchanged code), G=1 sigmoid(z) (Qwen4 build_norm_gated).
+template <int G> __device__ __forceinline__ float gate_act(float x) { if constexpr (G == 1) { return 1.0f / (1.0f + __expf(-x)); } else { return silu(x); } }
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -161,7 +163,7 @@ constexpr int SMEM3_FLOATS = SMEM_FLOATS + NW * STW_RP;
 //      the S_in/S_out alias of the in-place row is safe). After the first item the first ssm_out row is staged into the
 //      warp's (phase-B-idle) stg buffer and the second row requested, so phase C starts with two rows in flight/staged.
 //   Every dot product, reduction and store is the same expression in the same order -> bit-identical results.
-template <int PHASE, int RQK = 0, int PCS = 0, int PF = 0, int RP = 0>
+template <int PHASE, int RQK = 0, int PCS = 0, int PF = 0, int RP = 0, int G = 0>
 __global__ void __launch_bounds__(NT, RP ? 3 : 2) gdn_fused(Params P) {
     static_assert(!(PF && RP), "REPACK excludes PREF (phase-C staging is gone)");
     extern __shared__ float smem[];
@@ -352,7 +354,7 @@ __global__ void __launch_bounds__(NT, RP ? 3 : 2) gdn_fused(Params P) {
 #pragma unroll
                     for (int k = 0; k < NCG; ++k) tt += __ldcg(&s->ssq[hv * NCG + k]);
                     const float fh = rsqrtf(tt / SD + P.eps_gated);
-                    const float v = __ldcg(&s->attn[i]) * fh * __ldg(L.ssm_norm + t) * silu(__ldcg(&s->z[i]));
+                    const float v = __ldcg(&s->attn[i]) * fh * __ldg(L.ssm_norm + t) * gate_act<G>(__ldcg(&s->z[i]));
                     s->xg[i] = v;
                     const float bs = warp_sum(v);            // == block_sums(): sum b = elements 32b..32b+31, same lanes
                     if (lane == 0) s->sg[i >> 5] = bs;
@@ -383,7 +385,7 @@ __global__ void __launch_bounds__(NT, RP ? 3 : 2) gdn_fused(Params P) {
         }
         __syncthreads();
         for (int i = threadIdx.x; i < DI; i += NT)
-            xs[(i >> 6) * CH + (i & 63)] = __ldcg(&s->attn[i]) * fac[i >> 7] * __ldg(L.ssm_norm + (i & 127)) * silu(__ldcg(&s->z[i]));
+            xs[(i >> 6) * CH + (i & 63)] = __ldcg(&s->attn[i]) * fac[i >> 7] * __ldg(L.ssm_norm + (i & 127)) * gate_act<G>(__ldcg(&s->z[i]));
         __syncthreads();
         block_sums(xs, sums, DI);
         }
@@ -474,6 +476,7 @@ __device__ __forceinline__ void dot2v2(unsigned w0, unsigned w1, unsigned w2, un
 struct Params2 { Params p[2]; };
 constexpr int XS_HALF = H / 64 * CH;   // 2176 floats: one K=2048 activation set
 constexpr int N2R = 4;                 // max ssm_out rows per warp
+template <int G = 0>
 __global__ void __launch_bounds__(NT, 3) gdn_fused2(const Params2 PP) {
     extern __shared__ float smem[];
     __shared__ float qn[SD], kn[SD], vv[CGC], red[NW];
@@ -622,7 +625,7 @@ __global__ void __launch_bounds__(NT, 3) gdn_fused2(const Params2 PP) {
 #pragma unroll
                 for (int q = 0; q < NCG; ++q) tt += __ldcg(&s->ssq[hv * NCG + q]);
                 const float fh = rsqrtf(tt / SD + P.eps_gated);
-                const float v = __ldcg(&s->attn[i]) * fh * __ldg(L.ssm_norm + t) * silu(__ldcg(&s->z[i]));
+                const float v = __ldcg(&s->attn[i]) * fh * __ldg(L.ssm_norm + t) * gate_act<G>(__ldcg(&s->z[i]));
                 s->xg[i] = v;
                 const float bs = warp_sum(v);
                 if (lane == 0) s->sg[i >> 5] = bs;
@@ -722,6 +725,12 @@ static bool pref() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_PREF"
 // GDN3 card B, default OFF: packed ssm_out layout for phase C (QKREUSE+PCSHARE fused path only; PREF is not combined)
 static bool repack() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_REPACK") && qk_reuse() && pc_share() && !env_flag("GGML_CUDA_OCCAMY_GDN_3L"); return on; }
 // D1BF, default OFF: one gdn_fused2 launch for the N2SPLIT two-sequence window (REPACK path only)
+// Q4-O1, default OFF: Qwen4 GDN window (sigmoid gate, merged qkv_gate/beta_alpha views, HC residual). Kernel variant
+// G=1 is instantiated below; the Qwen4 matcher branch is not written yet, so with the flag on only a diagnostic is printed.
+static bool gdn_q4() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_Q4"); return on; }
+template __global__ void gdn_fused<0, 1, 1, 0, 1, 1>(Params);
+template __global__ void gdn_fused<0, 0, 0, 0, 0, 1>(Params);
+template __global__ void gdn_fused2<1>(const Params2);
 static bool n2gdn() { static const bool on = env_flag("GGML_CUDA_OCCAMY_N2GDN") && repack(); return on; }
 static long g_launch_n2 = 0;    // D1BF dispatch counter
 static long g_launch_pf = 0;    // GDN1 dispatch counter
@@ -786,7 +795,7 @@ static DevState & dev_state(int device) {
             fprintf(stderr, "occamy-gdn: repack variant %d blocks/SM -> grid %d (smem %zu B dyn)\n", per_sm_rp, d.grid_rp, SMEM3_FLOATS * sizeof(float));
             if (n2gdn()) {
                 int per_sm2 = 0;
-                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm2, gdn_fused2, NT, SMEM3_FLOATS * sizeof(float)));
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm2, gdn_fused2<0>, NT, SMEM3_FLOATS * sizeof(float)));
                 d.grid2 = std::min(per_sm2 * nsm, d.grid_rp);
                 if (d.grid2 * NW * N2R < H) { d.grid2 = 0; }   // phase C holds at most N2R rows per warp
                 if (d.grid2 > 0) {
@@ -839,6 +848,15 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     if (norm->op != GGML_OP_RMS_NORM) { return false; }
     const ggml_tensor * h = norm->src[0];
     const int ns=(int)ggml_nrows(h);
+    if (gdn_q4() && g_debug) {   // Q4-O1 diagnostic: why the Qwen4 window start is rejected (once per distinct shape/op)
+        static std::set<std::string> seen;
+        char b[256];
+        snprintf(b, sizeof b, "occamy-gdn-q4: norm %s h=%s op=%s type=%d ne=[%lld,%lld,%lld,%lld] contig=%d ns=%d",
+                 norm->name, h->name, ggml_op_desc(h), (int) h->type, (long long) h->ne[0], (long long) h->ne[1],
+                 (long long) h->ne[2], (long long) h->ne[3], (int) ggml_is_contiguous(h), ns);
+        std::string key = std::string(ggml_op_desc(h)) + std::to_string(h->ne[0]) + "/" + std::to_string(h->ne[1]) + "/" + std::to_string(ns);
+        if (seen.insert(key).second) { fprintf(stderr, "%s\n", b); }
+    }
     if (h->type != GGML_TYPE_F32 || h->ne[0] != H || !ggml_is_contiguous(h)) { return false; }
     if (ns!=1 && !(ns==2 && env_flag("GGML_CUDA_OCCAMY_GDN_STATE_DIRECT") && ggml_cuda_info().devices[ctx.device].cc==520 && ggml_cuda_gdn_direct_pair_supported())) { return false; }
     m.n_seqs=ns;
@@ -1196,7 +1214,7 @@ bool ggml_cuda_occamy_gdn_split2(ggml_backend_cuda_context & ctx, const ggml_cud
         else    { gdn_launch_impl(ctx, m, nullptr, &ov); }
     }
     if (pk) {
-        gdn_fused2<<<d.grid2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP);
+        gdn_fused2<0><<<d.grid2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP);
         CUDA_CHECK(cudaGetLastError());
         if (g_debug && (++g_launch_n2 == 1 || g_launch_n2 % 3000 == 0)) { fprintf(stderr, "occamy-gdn: n2gdn launches %ld\n", g_launch_n2); }
     }
