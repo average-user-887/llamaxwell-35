@@ -42,5 +42,7 @@ void ggml_cuda_occamy_gdn_launch(ggml_backend_cuda_context & ctx, const ggml_cud
 // Returns false (caller keeps the STATE_DIRECT path) when the layout is not covered.
 // D1BF (GGML_CUDA_OCCAMY_N2GDN=1, needs N2SPLIT=1 and the REPACK path): the two n=1 launches become one gdn_fused2 launch
 // (weights read once, per-sequence arithmetic unchanged); falls back to two launches when its occupancy grid is too small.
-bool ggml_cuda_occamy_gdn_split2(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m);
+// Q4-N8: also the Qwen4 window (m.q4) with 2..4 sequences (pairs -> gdn_fused2<1>, odd row -> n=1 G=1 launch); with
+// GGML_CUDA_OCCAMY_GDN_Q4=1 it needs neither N2SPLIT nor STATE_DIRECT. out_override (CHECK only) replaces the [H, ns] output.
+bool ggml_cuda_occamy_gdn_split2(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m, float * out_override = nullptr);
 void ggml_cuda_occamy_gdn_graph_begin();

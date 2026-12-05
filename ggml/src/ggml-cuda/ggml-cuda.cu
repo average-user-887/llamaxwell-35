@@ -3799,6 +3799,90 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+// Q4-N8 CHECK (GGML_CUDA_OCCAMY_GDN_CHECK_NS=N: the first N multi-sequence Qwen4 GDN windows): fused split launch into a
+// temp output, snapshot/restore of every touched state row (sources and destinations), stock ops, per-sequence max diffs of
+// output / SSM state / conv state, and an FP64 host reference of the qkv GEMV (newest conv tap = Wqkv . h_k) per sequence.
+static bool ggml_cuda_occamy_gdn_q4_check_ns(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, const ggml_cuda_occamy_gdn_match & m) {
+    const int ns = m.n_seqs;
+    const int64_t HH = 2048, NC = 3 * 8192, NS = 32 * 128 * 128, NQ = 8192;
+    if (m.conv_stride != (size_t) NC || m.ssm_stride != (size_t) NS || m.wqkv->type != GGML_TYPE_Q4_0) { return false; }
+    cudaStream_t st = cuda_ctx->stream();
+    std::vector<int32_t> sv(ns);
+    CUDA_CHECK(cudaMemcpyAsync(sv.data(), m.s_copy->data, ns * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    const int64_t head = (m.conv_out - m.conv_base) / NC;
+    std::vector<int64_t> rows;
+    for (int k = 0; k < ns; ++k) { if (sv[k] < 0) { return false; } rows.push_back(sv[k]); rows.push_back(head + k); }
+    std::sort(rows.begin(), rows.end()); rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    std::vector<std::vector<float>> snc(rows.size(), std::vector<float>(NC)), sns(rows.size(), std::vector<float>(NS));
+    std::vector<float> hh(ns * HH);
+    CUDA_CHECK(cudaMemcpyAsync(hh.data(), m.h->data, ns * HH * sizeof(float), cudaMemcpyDeviceToHost, st));
+    for (size_t r = 0; r < rows.size(); ++r) {
+        CUDA_CHECK(cudaMemcpyAsync(snc[r].data(), m.conv_base + rows[r] * NC, NC * sizeof(float), cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaMemcpyAsync(sns[r].data(), m.ssm_base  + rows[r] * NS, NS * sizeof(float), cudaMemcpyDeviceToHost, st));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    ggml_cuda_pool_alloc<float> tmp(cuda_ctx->pool(), ns * HH);
+    if (!ggml_cuda_occamy_gdn_split2(*cuda_ctx, m, tmp.get())) { return false; }   // declines before writing anything
+    std::vector<float> a(ns * HH), b(ns * HH), fc(ns * NC), sc(ns * NC), fs(ns * NS), ss(ns * NS);
+    CUDA_CHECK(cudaMemcpyAsync(a.data(),  tmp.get(),   ns * HH * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(fc.data(), m.conv_out,  ns * NC * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(fs.data(), m.state_out, ns * NS * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    for (size_t r = 0; r < rows.size(); ++r) {
+        CUDA_CHECK(cudaMemcpyAsync((void *) (m.conv_base + rows[r] * NC), snc[r].data(), NC * sizeof(float), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync((void *) (m.ssm_base  + rows[r] * NS), sns[r].data(), NS * sizeof(float), cudaMemcpyHostToDevice, st));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    for (int j = i; j < i + m.n_nodes; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_is_empty(t) || ggml_cuda_is_view_or_noop(t) || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) { continue; }
+        cuda_ctx->q8r_valid = false;
+        cuda_ctx->q8r_pend  = false;
+        ggml_cuda_compute_forward(*cuda_ctx, t);
+    }
+    cuda_ctx->q8r_valid = false;
+    cuda_ctx->q8r_pend  = false;
+    CUDA_CHECK(cudaMemcpyAsync(b.data(),  m.out->data, ns * HH * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(sc.data(), m.conv_out,  ns * NC * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(ss.data(), m.state_out, ns * NS * sizeof(float), cudaMemcpyDeviceToHost, st));
+    std::vector<uint8_t> wq(NQ * m.wqkv->nb[1]);
+    CUDA_CHECK(cudaMemcpyAsync(wq.data(), m.wqkv->data, wq.size(), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    auto cmp = [](const float * x, const float * y, int64_t n, double & mr) {
+        double ma = 0, mb = 0;
+        for (int64_t k = 0; k < n; ++k) { ma = std::max(ma, (double) fabsf(x[k] - y[k])); mb = std::max(mb, (double) fabsf(y[k])); }
+        mr = mb > 0 ? ma / mb : 0;
+        return ma;
+    };
+    for (int k = 0; k < ns; ++k) {
+        double orr, sr, cr;
+        const double oa = cmp(a.data() + k * HH, b.data() + k * HH, HH, orr);
+        const double sa = cmp(fs.data() + k * NS, ss.data() + k * NS, NS, sr);
+        const double ca = cmp(fc.data() + k * NC, sc.data() + k * NC, NC, cr);
+        double rf = 0, rs = 0, rm = 0;
+        for (int64_t c = 0; c < NQ; ++c) {
+            const uint8_t * rowp = wq.data() + c * m.wqkv->nb[1];
+            double acc = 0;
+            for (int64_t blk = 0; blk < HH / 32; ++blk) {
+                const block_q4_0 * q = (const block_q4_0 *) (rowp + blk * sizeof(block_q4_0));
+                const double d = __half2float(q->d);
+                for (int j = 0; j < 16; ++j) {
+                    acc += d * ((int) (q->qs[j] & 0xF) - 8) * (double) hh[k * HH + blk * 32 + j];
+                    acc += d * ((int) (q->qs[j] >> 4)  - 8) * (double) hh[k * HH + blk * 32 + j + 16];
+                }
+            }
+            rm = std::max(rm, fabs(acc));
+            rf = std::max(rf, fabs(fc[k * NC + 2 + 3 * c] - acc));
+            rs = std::max(rs, fabs(sc[k * NC + 2 + 3 * c] - acc));
+        }
+        fprintf(stderr, "occamy-gdn CHECKNS %s seq %d/%d s_copy %d head %ld: out max_abs %.3e rel %.3e | state max_abs %.3e rel %.3e | conv max_abs %.3e rel %.3e"
+                " | QKVREF max|ref| %.3e fused max_abs %.3e rel %.3e stock max_abs %.3e rel %.3e\n",
+                m.out->name, k, ns, sv[k], (long) head, oa, orr, sa, sr, ca, cr, rm, rf, rm > 0 ? rf / rm : 0, rs, rm > 0 ? rs / rm : 0);
+    }
+    return true;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
@@ -3813,7 +3897,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // native-occamy Track G: whole qwen35moe GDN layer segment (attn_norm .. attention residual add) as one fused decode kernel
     if (!inside_state_direct && (node->op == GGML_OP_RMS_NORM || (node->op == GGML_OP_MUL_MAT && ggml_cuda_occamy_gdn_q4())) && ggml_cuda_occamy_gdn_enabled() && cuda_ctx->stream_context().concurrent_events.empty()) {
         ggml_cuda_occamy_gdn_match m;
-        if (ggml_cuda_occamy_gdn_match_window(*cuda_ctx, cgraph, i, m)) {
+        bool gdn_ok = ggml_cuda_occamy_gdn_match_window(*cuda_ctx, cgraph, i, m);
+        if (gdn_ok && m.q4 && m.n_seqs >= 2) {
+            // Q4-N8: multi-sequence Qwen4 window -> per-row split launch (pairs fused); layout not covered -> stock ops
+            static int checks_ns = getenv("GGML_CUDA_OCCAMY_GDN_CHECK_NS") ? atoi(getenv("GGML_CUDA_OCCAMY_GDN_CHECK_NS")) : 0;
+            const bool checked = checks_ns > 0 && ggml_cuda_occamy_gdn_q4_check_ns(cuda_ctx, cgraph, i, m);
+            if (checked) { --checks_ns; }
+            if (checked || ggml_cuda_occamy_gdn_split2(*cuda_ctx, m)) {
+                cuda_ctx->q8r_valid = false;
+                cuda_ctx->q8r_pend  = false;
+                return m.n_nodes - 1;
+            }
+            gdn_ok = false;
+        }
+        if (gdn_ok) {
             if(m.n_seqs==2 && ggml_cuda_occamy_n2split() && ggml_cuda_occamy_gdn_split2(*cuda_ctx, m)) {
                 cuda_ctx->q8r_valid = false;
                 cuda_ctx->q8r_pend  = false;
