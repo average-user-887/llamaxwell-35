@@ -728,7 +728,7 @@ static bool repack() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_REP
 // D1BF, default OFF: one gdn_fused2 launch for the N2SPLIT two-sequence window (REPACK path only)
 // Q4-O1, default OFF: Qwen4 GDN window (sigmoid gate, merged qkv_gate/beta_alpha views, HC residual). Kernel variant
 // G=1 is instantiated below; the Qwen4 matcher branch is not written yet, so with the flag on only a diagnostic is printed.
-static bool gdn_q4() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_Q4"); return on; }
+static bool gdn_q4() { static const bool on = [](){ const char * e = getenv("GGML_CUDA_OCCAMY_GDN_Q4"); return e == nullptr || atoi(e) != 0; }(); return on; }  // default ON (cert adopt); =0 opts out
 template __global__ void gdn_fused<0, 1, 1, 0, 1, 1>(Params);
 template __global__ void gdn_fused<0, 0, 0, 0, 0, 1>(Params);
 template __global__ void gdn_fused2<1>(const Params2);
