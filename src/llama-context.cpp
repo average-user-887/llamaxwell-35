@@ -241,6 +241,10 @@ llama_context::llama_context(
     cparams.auto_flid = false;
 
     cparams.fused_dsv4_hc_pre  = true;
+    {
+        const char * e = getenv("LLAMA_QSA_TOP_K_MASK");
+        cparams.fused_top_k_mask = e && atoi(e) != 0;
+    }
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = true;
