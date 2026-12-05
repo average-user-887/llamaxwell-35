@@ -34,6 +34,7 @@ constexpr int NROWS_A = NQKV + DI + 2 * NVH;
 constexpr int CONV_N = 3 * NQKV;       // conv state floats per row
 constexpr int SSM_N  = NVH * SD * SD;  // ssm state floats per row
 constexpr unsigned SPIN_LIMIT = 1u << 26;
+constexpr int QMAXS = 4;               // Q4-N8: max decode sequences of the Qwen4 split launch
 
 struct Layer {
     const float * attn_norm, * conv_w, * ssm_a, * dt_bias, * ssm_norm;
@@ -706,6 +707,8 @@ struct DevState {
     int grid_rp = 0;   // GDN3 card B: grid of the REPACK variant (co-resident blocks only)
     Scratch * scratch2 = nullptr;   // D1BF: second sequence's scratch
     int grid2 = 0;                  // D1BF: grid of gdn_fused2 (co-resident, <= grid_rp)
+    // Q4-N8: grids of the G=1 (Qwen4) variants = min(G=0 grid, measured G=1 occupancy); set only with GGML_CUDA_OCCAMY_GDN_Q4
+    int grid_q4 = 0, grid_rp_q4 = 0, grid2_q4 = 0;
 };
 __global__ void rp_pack(const unsigned * __restrict__ src, unsigned * __restrict__ dst) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;   // H * 576 words
@@ -799,7 +802,14 @@ static DevState & dev_state(int device) {
                 CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm2, gdn_fused2<0>, NT, SMEM3_FLOATS * sizeof(float)));
                 d.grid2 = std::min(per_sm2 * nsm, d.grid_rp);
                 if (d.grid2 * NW * N2R < H) { d.grid2 = 0; }   // phase C holds at most N2R rows per warp
-                if (d.grid2 > 0) {
+                if (gdn_q4()) {   // Q4-N8: the G=1 two-sequence kernel gets its own co-residency-checked grid
+                    int per_sm2q = 0;
+                    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm2q, gdn_fused2<1>, NT, SMEM3_FLOATS * sizeof(float)));
+                    d.grid2_q4 = std::min(per_sm2q * nsm, d.grid_rp);
+                    if (d.grid2_q4 * NW * N2R < H) { d.grid2_q4 = 0; }
+                    fprintf(stderr, "occamy-gdn: q4 n2gdn variant %d blocks/SM -> grid %d\n", per_sm2q, d.grid2_q4);
+                }
+                if (d.grid2 > 0 || d.grid2_q4 > 0) {
                     CUDA_CHECK(cudaMalloc((void **)&d.scratch2, sizeof(Scratch)));
                     CUDA_CHECK(cudaMemset(d.scratch2, 0, sizeof(Scratch)));
                 }
@@ -810,6 +820,17 @@ static DevState & dev_state(int device) {
         if (const char * e = getenv("GGML_CUDA_OCCAMY_GDN_GRID")) {
             const int cap = atoi(e);
             if (cap > 0 && d.grid > cap) { d.grid = cap; fprintf(stderr, "occamy-gdn: grid cap -> %d\n", d.grid); }
+        }
+        if (gdn_q4()) {   // Q4-N8: G=1 single-sequence variants never exceed their own measured occupancy (grid barrier)
+            int a = 0, b = 0;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, gdn_fused<0, 0, 0, 0, 0, 1>, NT, SMEM2_FLOATS * sizeof(float)));
+            d.grid_q4 = d.grid > 0 ? std::min(d.grid, a * nsm) : d.grid;
+            if (d.grid_rp > 0) {
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, gdn_fused<0, 1, 1, 0, 1, 1>, NT, SMEM3_FLOATS * sizeof(float)));
+                d.grid_rp_q4 = std::min(d.grid_rp, b * nsm);
+            }
+            fprintf(stderr, "occamy-gdn: q4 variants %d/%d blocks/SM -> grid %d (G0 %d), rp grid %d (G0 %d)\n", a, b, d.grid_q4, d.grid,
+                    d.grid_rp_q4, d.grid_rp);
         }
     }
     return d;
@@ -853,7 +874,7 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     if (norm->op != GGML_OP_RMS_NORM && !q4w) { return false; }
     const ggml_tensor * h = q4w ? norm->src[1] : norm->src[0];
     const int ns=(int)ggml_nrows(h);
-    if (q4w && ns != 1) { return false; }   // Q4-O1: single-sequence launch only
+    if (q4w && (ns < 1 || ns > QMAXS)) { return false; }   // Q4-N8: 1..4 decode sequences (ns >= 2 -> per-row split launch)
     if (gdn_q4() && g_debug) {   // Q4-O1 diagnostic: why the Qwen4 window start is rejected (once per distinct shape/op)
         static std::set<std::string> seen;
         char b[256];
@@ -864,7 +885,7 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
         if (seen.insert(key).second) { fprintf(stderr, "%s\n", b); }
     }
     if (h->type != GGML_TYPE_F32 || h->ne[0] != H || !ggml_is_contiguous(h)) { return false; }
-    if (ns!=1 && !(ns==2 && env_flag("GGML_CUDA_OCCAMY_GDN_STATE_DIRECT") && ggml_cuda_info().devices[ctx.device].cc==520 && ggml_cuda_gdn_direct_pair_supported())) { return false; }
+    if (ns!=1 && !q4w && !(ns==2 && env_flag("GGML_CUDA_OCCAMY_GDN_STATE_DIRECT") && ggml_cuda_info().devices[ctx.device].cc==520 && ggml_cuda_gdn_direct_pair_supported())) { return false; }
     m.n_seqs=ns;
 
     // window end: first ADD after i that takes h directly (the attention residual add)
@@ -1100,10 +1121,16 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     if (m.conv_stride < CONV_N || m.ssm_stride < SSM_N || ((uintptr_t) m.conv_base & 15) || ((uintptr_t) m.ssm_base & 15) ||
         ((uintptr_t) m.conv_out & 15) || ((uintptr_t) m.state_out & 15)) { return rej("state layout/alignment"); }
 
-    if(ns==2 && (m.conv_stride!=CONV_N || m.ssm_stride!=SSM_N ||
+    // Q4-N8: the multi-sequence Qwen4 window runs only as the split launch (destination rows kv_head..+ns-1, dense rows)
+    if (q4w && ns >= 2 && (m.conv_stride != (size_t) CONV_N || m.ssm_stride != (size_t) SSM_N ||
+        ((uintptr_t) m.conv_out - (uintptr_t) m.conv_base) % (CONV_N * sizeof(float)) ||
+        ((uintptr_t) m.state_out - (uintptr_t) m.ssm_base) % (SSM_N * sizeof(float)) ||
+        ((uintptr_t) m.conv_out - (uintptr_t) m.conv_base) / (CONV_N * sizeof(float)) !=
+        ((uintptr_t) m.state_out - (uintptr_t) m.ssm_base) / (SSM_N * sizeof(float)))) { return rej("q4: multi-seq state rows not dense/paired"); }
+    if(!q4w && ns==2 && (m.conv_stride!=CONV_N || m.ssm_stride!=SSM_N ||
         ((uintptr_t)m.conv_out-(uintptr_t)m.conv_base)%(CONV_N*sizeof(float)) ||
         ((uintptr_t)m.state_out-(uintptr_t)m.ssm_base)%(SSM_N*sizeof(float)))) { return rej("paired state rows must be contiguous and aligned"); }
-    if(ns==2) {
+    if(!q4w && ns==2) {
         if(!ggml_are_same_stride(gdn->src[0],gdn->src[1]) || !ggml_is_contiguous_rows(gdn->src[0]) ||
            !ggml_is_contiguous_rows(gdn->src[2]) || !ggml_is_contiguous(gdn->src[3]) || !ggml_is_contiguous(gdn->src[4]) ||
            gdn->src[0]->ne[0]!=SD || gdn->src[0]->ne[3]!=2 || gdn->src[3]->ne[0]!=1) return rej("direct state input stride/shape");
@@ -1126,13 +1153,14 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     }
     DevState & d = dev_state(ctx.device);
     if (d.grid <= 0) { return rej("occupancy 0"); }
-    if(ns==2 && g_debug) { static bool once=false;if(!once){fprintf(stderr,"occamy-state-direct: matched two-sequence window, n_rs=2\n");once=true;} }
+    if (q4w && d.grid_q4 <= 0) { return rej("q4: occupancy 0"); }
+    if(!q4w && ns==2 && g_debug) { static bool once=false;if(!once){fprintf(stderr,"occamy-state-direct: matched two-sequence window, n_rs=2\n");once=true;} }
     g_engaged++;
     if (q4w && g_debug) {   // Q4-N7: one line per distinct fused window (graph size, start node) -> fire count per graph
         static std::set<std::pair<int, int>> fired;
-        if (fired.size() < 512 && fired.insert({ cgraph->n_nodes, i }).second) {
-            fprintf(stderr, "occamy-gdn-q4: fused window g%d %d..%d (%d nodes) %s -> %s pre_gr=%d\n", cgraph->n_nodes, i, end, n,
-                    norm->name, out->name, pre_gr ? 1 : 0);
+        if (fired.size() < 512 && fired.insert({ cgraph->n_nodes * 8 + ns, i }).second) {
+            fprintf(stderr, "occamy-gdn-q4: fused window g%d %d..%d (%d nodes) %s -> %s pre_gr=%d ns=%d\n", cgraph->n_nodes, i, end, n,
+                    norm->name, out->name, pre_gr ? 1 : 0, ns);
         }
     }
     if (g_debug && ns==1 && (g_engaged == 1 || g_engaged % 3000 == 0)) {
@@ -1205,20 +1233,25 @@ void ggml_cuda_occamy_gdn_launch(ggml_backend_cuda_context & ctx, const ggml_cud
 static uint64_t g_graph_gen = 1;
 void ggml_cuda_occamy_gdn_graph_begin() { ++g_graph_gen; }
 
-bool ggml_cuda_occamy_gdn_split2(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m) {
-    if (m.n_seqs != 2 || m.conv_stride != (size_t) CONV_N || m.ssm_stride != (size_t) SSM_N) { return false; }
+// D1b/D1BF: two-sequence Qwen3.6 window. Q4-N8: also the Qwen4 (m.q4) window with 2..QMAXS sequences: rows are taken in
+// pairs by gdn_fused2<1> (one weight read per pair) when its grid is available, an odd last row (or every row without it)
+// by the single-sequence G=1 launch. Per sequence the arithmetic is that of the n=1 G=1 kernel (same expressions/order).
+bool ggml_cuda_occamy_gdn_split2(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m, float * out_override) {
+    const int ns = m.n_seqs;
+    if ((m.q4 ? (ns < 2 || ns > QMAXS) : ns != 2) || m.conv_stride != (size_t) CONV_N || m.ssm_stride != (size_t) SSM_N) { return false; }
     const ptrdiff_t dc = m.conv_out - m.conv_base, ds = m.state_out - m.ssm_base;
     if (dc < 0 || ds < 0 || dc % CONV_N || ds % SSM_N || dc / CONV_N != ds / SSM_N) { return false; }
     const int64_t head = dc / CONV_N;
     cudaStream_t st = ctx.stream();
     // s_copy is a graph input uploaded before compute and shared by every GDN layer: read it once per graph
-    static uint64_t gen = 0; static const void * ptr = nullptr; static int32_t sv[2] = { 0, 0 };
-    if (gen != g_graph_gen || ptr != m.s_copy->data) {
-        CUDA_CHECK(cudaMemcpyAsync(sv, m.s_copy->data, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    static uint64_t gen = 0; static const void * ptr = nullptr; static int nsv = 0; static int32_t sv[QMAXS] = { 0, 0 };
+    if (gen != g_graph_gen || ptr != m.s_copy->data || nsv != ns) {
+        CUDA_CHECK(cudaMemcpyAsync(sv, m.s_copy->data, ns * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         CUDA_CHECK(cudaStreamSynchronize(st));
-        gen = g_graph_gen; ptr = m.s_copy->data;
+        gen = g_graph_gen; ptr = m.s_copy->data; nsv = ns;
     }
-    if (sv[0] < 0 || sv[1] < 0) { return false; }
+    bool ident = true;
+    for (int k = 0; k < ns; ++k) { if (sv[k] < 0) { return false; } ident = ident && sv[k] == head + k; }
     static int32_t * dzero[GGML_CUDA_MAX_DEVICES] = {};
     if (!dzero[ctx.device]) {
         CUDA_CHECK(cudaMalloc(&dzero[ctx.device], sizeof(int32_t)));
@@ -1227,34 +1260,38 @@ bool ggml_cuda_occamy_gdn_split2(ggml_backend_cuda_context & ctx, const ggml_cud
     // build_rs state_zero rows first (once: a later memset could clobber a row the first launch already wrote)
     if (m.zero_conv) { CUDA_CHECK(cudaMemsetAsync(m.zero_conv, 0, CONV_N * sizeof(float), st)); }
     if (m.zero_ssm)  { CUDA_CHECK(cudaMemsetAsync(m.zero_ssm,  0, SSM_N  * sizeof(float), st)); }
-    if (!(sv[0] == head && sv[1] == head + 1)) {
+    if (!ident) {
         // general gather (reorder, copy/fork [r,r], zeroed joiner): read every source row, then write the destination rows
-        ggml_cuda_pool_alloc<float> tmp(ctx.pool(), 2 * (size_t) (CONV_N + SSM_N));
-        float * tc = tmp.get(), * ts = tmp.get() + 2 * (size_t) CONV_N;
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
+        ggml_cuda_pool_alloc<float> tmp(ctx.pool(), ns * (size_t) (CONV_N + SSM_N));
+        float * tc = tmp.get(), * ts = tmp.get() + ns * (size_t) CONV_N;
+        for (int k = 0; k < ns; ++k) {
             CUDA_CHECK(cudaMemcpyAsync(tc + (size_t) k * CONV_N, m.conv_base + (size_t) sv[k] * CONV_N, CONV_N * sizeof(float), cudaMemcpyDeviceToDevice, st));
             CUDA_CHECK(cudaMemcpyAsync(ts + (size_t) k * SSM_N,  m.ssm_base  + (size_t) sv[k] * SSM_N,  SSM_N  * sizeof(float), cudaMemcpyDeviceToDevice, st));
         }
-        CUDA_CHECK(cudaMemcpyAsync(m.conv_out,  tc, 2 * CONV_N * sizeof(float), cudaMemcpyDeviceToDevice, st));
-        CUDA_CHECK(cudaMemcpyAsync(m.state_out, ts, 2 * SSM_N  * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(m.conv_out,  tc, ns * CONV_N * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(m.state_out, ts, ns * SSM_N  * sizeof(float), cudaMemcpyDeviceToDevice, st));
         if (g_debug) { static long n_g = 0; ++n_g; if ((n_g & (n_g - 1)) == 0) { fprintf(stderr, "occamy-gdn: N2SPLIT gather s_copy=[%d,%d] head=%ld (%ld)\n", sv[0], sv[1], (long) head, n_g); } }
     }
     DevState & d = dev_state(ctx.device);
-    const uint8_t * pk = n2gdn() && d.grid2 > 0 ? rp_lookup(ctx.device, m.wout, st) : nullptr;
-    Params2 PP;
-    for (int k = 0; k < 2; ++k) {
-        const gdn_row_ov ov = { k, dzero[ctx.device], m.conv_out + (size_t) k * CONV_N, m.state_out + (size_t) k * SSM_N,
-                                m.conv_out + (size_t) k * CONV_N, m.state_out + (size_t) k * SSM_N };
-        if (pk) { PP.p[k] = fill_params(m, nullptr, &ov, k ? d.scratch2 : d.scratch); PP.p[k].L.out = pk; }
-        else    { gdn_launch_impl(ctx, m, nullptr, &ov); }
+    const int g2 = m.q4 ? d.grid2_q4 : d.grid2;
+    const uint8_t * pk = n2gdn() && g2 > 0 ? rp_lookup(ctx.device, m.wout, st) : nullptr;
+    for (int k0 = 0; k0 < ns; k0 += 2) {
+        const bool pair = pk && k0 + 1 < ns;
+        Params2 PP;
+        for (int k = k0; k < std::min(ns, k0 + 2); ++k) {
+            const gdn_row_ov ov = { k, dzero[ctx.device], m.conv_out + (size_t) k * CONV_N, m.state_out + (size_t) k * SSM_N,
+                                    m.conv_out + (size_t) k * CONV_N, m.state_out + (size_t) k * SSM_N };
+            if (pair) { PP.p[k - k0] = fill_params(m, out_override, &ov, (k - k0) ? d.scratch2 : d.scratch); PP.p[k - k0].L.out = pk; }
+            else      { gdn_launch_impl(ctx, m, out_override, &ov); }
+        }
+        if (pair) {
+            if (m.q4) { gdn_fused2<1><<<g2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP); }
+            else      { gdn_fused2<0><<<g2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP); }
+            CUDA_CHECK(cudaGetLastError());
+            if (g_debug && (++g_launch_n2 == 1 || g_launch_n2 % 3000 == 0)) { fprintf(stderr, "occamy-gdn: n2gdn launches %ld\n", g_launch_n2); }
+        }
     }
-    if (pk) {
-        gdn_fused2<0><<<d.grid2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP);
-        CUDA_CHECK(cudaGetLastError());
-        if (g_debug && (++g_launch_n2 == 1 || g_launch_n2 % 3000 == 0)) { fprintf(stderr, "occamy-gdn: n2gdn launches %ld\n", g_launch_n2); }
-    }
-    if (g_debug) { static long n_s = 0; ++n_s; if ((n_s & (n_s - 1)) == 0) { fprintf(stderr, "occamy-gdn: N2SPLIT windows %ld\n", n_s); } }
+    if (g_debug) { static long n_s = 0; ++n_s; if ((n_s & (n_s - 1)) == 0) { fprintf(stderr, "occamy-gdn: N2SPLIT windows %ld (ns %d q4 %d)\n", n_s, ns, m.q4); } }
     return true;
 }
 
@@ -1292,9 +1329,9 @@ static void gdn_launch_impl(ggml_backend_cuda_context & ctx, const ggml_cuda_occ
     if (m.zero_ssm && !ov)  { CUDA_CHECK(cudaMemsetAsync(m.zero_ssm,  0, SSM_N  * sizeof(float), st)); }
     const size_t smem = SMEM2_FLOATS * sizeof(float);
     if (m.q4) {   // Q4-O1: Qwen4 window, G=1 (single-sequence; RP path when packed ssm_out is available)
-        const uint8_t * pk = (!three && repack() && d.grid_rp > 0) ? rp_lookup(ctx.device, m.wout, st) : nullptr;
-        if (pk) { P.L.out = pk; gdn_fused<0, 1, 1, 0, 1, 1><<<d.grid_rp, NT, SMEM3_FLOATS * sizeof(float), st>>>(P); }
-        else    { gdn_fused<0, 0, 0, 0, 0, 1><<<d.grid, NT, smem, st>>>(P); }
+        const uint8_t * pk = (!three && repack() && d.grid_rp_q4 > 0) ? rp_lookup(ctx.device, m.wout, st) : nullptr;
+        if (pk) { P.L.out = pk; gdn_fused<0, 1, 1, 0, 1, 1><<<d.grid_rp_q4, NT, SMEM3_FLOATS * sizeof(float), st>>>(P); }
+        else    { gdn_fused<0, 0, 0, 0, 0, 1><<<d.grid_q4, NT, smem, st>>>(P); }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
