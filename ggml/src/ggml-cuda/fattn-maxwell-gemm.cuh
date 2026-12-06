@@ -31,6 +31,21 @@ static std::atomic<bool> occamy_fa_gemm_used{false};
 static std::atomic<uint64_t> occamy_fa_gemm_fused_calls{0};
 static std::atomic<uint64_t> occamy_fa_gemm_fused_launches{0};
 
+// N13 sparse hint (GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=1, default off): accept FA nodes that carry
+// op_params[4] = n_kv_max > 0 (ggml_flash_attn_ext_set_n_kv_max, e.g. Qwen4 QSA top-k selection).
+// n_kv_max is only an upper bound on the finite entries per mask row; the mask stays authoritative
+// (the CPU reference ignores the hint), so the dense masked GEMM path is exact for these nodes.
+// sparse_calls = engaged FA ops that carried n_kv_max > 0. Line printed only when the flag is on.
+static std::atomic<uint64_t> occamy_fa_gemm_sparse_calls{0};
+
+static bool occamy_fa_gemm_sparse_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_CUDA_FA_MAXWELL_GEMM_SPARSE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 static bool occamy_fa_gemm_fused_enabled() {
     static const bool enabled = [] {
         const char * value = std::getenv("GGML_CUDA_FA_MAXWELL_GEMM_FUSED");
@@ -64,6 +79,10 @@ static void occamy_fa_gemm_print(const char * when) {
         std::fprintf(stderr, "occamy_fa_gemm_fused: calls=%llu softmax_launches=%llu when=%s\n",
             (unsigned long long) occamy_fa_gemm_fused_calls.load(std::memory_order_relaxed),
             (unsigned long long) occamy_fa_gemm_fused_launches.load(std::memory_order_relaxed), when);
+    }
+    if (occamy_fa_gemm_sparse_enabled()) {
+        std::fprintf(stderr, "occamy_fa_gemm_sparse: calls=%llu when=%s\n",
+            (unsigned long long) occamy_fa_gemm_sparse_calls.load(std::memory_order_relaxed), when);
     }
     std::fflush(stderr);
 }
@@ -396,11 +415,16 @@ static bool ggml_cuda_flash_attn_ext_maxwell_gemm(ggml_backend_cuda_context & ct
     std::memcpy(&scale, reinterpret_cast<const float *>(dst->op_params) + 0, sizeof(float));
     std::memcpy(&max_bias, reinterpret_cast<const float *>(dst->op_params) + 1, sizeof(float));
     std::memcpy(&softcap, reinterpret_cast<const float *>(dst->op_params) + 2, sizeof(float));
-    if (!std::isfinite(scale) || max_bias != 0.0f || softcap != 0.0f || ggml_get_op_params_i32(dst, 4) != 0) {
+    const int32_t n_kv_max_hint = ggml_get_op_params_i32(dst, 4);
+    if (!std::isfinite(scale) || max_bias != 0.0f || softcap != 0.0f ||
+        (n_kv_max_hint != 0 && !(occamy_fa_gemm_sparse_enabled() && mask))) {
         OFG_FALLBACK(opparams);
     }
 #undef OFG_FALLBACK
     occamy_fa_gemm_engaged.fetch_add(1, std::memory_order_relaxed);
+    if (n_kv_max_hint != 0) {
+        occamy_fa_gemm_sparse_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     const int total_queries = queries->ne[1];
     if (total_queries > maxwell_gemm_max_chunk_queries) {
         occamy_fa_gemm_q_tiled.fetch_add(1, std::memory_order_relaxed);

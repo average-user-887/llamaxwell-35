@@ -11827,6 +11827,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         }
     }
+    // Same shapes with the n_kv_max sparse hint (op_params[4], Qwen4 QSA prefill). The GEMM path takes
+    // these only with GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=1; nb 1025/1536 cross the 1024-row Q chunk.
+    for (int kv : { 4096, 8448 }) {
+        for (int nb : { 64, 100, 1025, 1536 }) {
+            for (int64_t n_kv_max : { 512, 2047 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, n_kv_max));
+            }
+        }
+    }
 
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {

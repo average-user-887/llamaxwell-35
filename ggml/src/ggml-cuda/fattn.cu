@@ -7,6 +7,8 @@
 #include "fattn-occamy.cuh"
 #include "fattn-maxwell-gemm.cuh"
 
+#include <thread>
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
 template <int ncols1, bool oob>
@@ -783,9 +785,211 @@ static void ggml_cuda_flash_attn_ext_stock(ggml_backend_cuda_context & ctx, ggml
     }
 }
 
+// Q4-N17 CHECK (GGML_CUDA_FA_GEMM_CHECK=N, default 0 = off): for the first N FA ops on which the Maxwell
+// GEMM path engaged, copy Q/K/V/mask to the host and compute an FP64 reference on a strided sample of
+// query rows (GGML_CUDA_FA_GEMM_CHECK_ROWS, default 16; all 16 heads, all 256 dims). Compared against
+// FP64: (a) the GEMM output, (b) the stock FA output on the same inputs, (c) a forced-reorder floor =
+// stock FA on K/V/mask rotated by r keys (attention is invariant under a key permutation, but tile
+// membership and every reduction order change). The GEMM output is restored into dst afterwards, so
+// the graph sees exactly what it would without the check. Error per element = |x - ref| / max|ref| of
+// its (row, head) vector; reported as max and mean over all checked elements, plus max_abs.
+// Off: one static int compare per engaged FA op.
+static int ggml_cuda_fa_gemm_check_budget_init() {
+    const char * v = std::getenv("GGML_CUDA_FA_GEMM_CHECK");
+    return v ? std::max(0, std::atoi(v)) : 0;
+}
+static int ggml_cuda_fa_gemm_check_budget = ggml_cuda_fa_gemm_check_budget_init();
+
+struct ggml_cuda_fa_check_err {
+    double max_rel = 0.0, sum_rel = 0.0, max_abs = 0.0;
+    int64_t n = 0;
+    bool finite = true;
+};
+
+static void ggml_cuda_fa_gemm_check(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * M = dst->src[3];
+    cudaStream_t st = ctx.stream();
+    const int64_t D = 256, HQ = 16, HK = 2;   // the only shape the GEMM path accepts
+    const int64_t nq = Q->ne[1], nk = K->ne[1];
+    float scale;
+    std::memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+
+    // host snapshots: GEMM output, inputs (byte spans of possibly strided views)
+    const size_t nd = ggml_nelements(dst);
+    std::vector<float> out_gemm(nd), out_stock(nd), out_reord(nd);
+    std::vector<char> hq(ggml_nbytes(Q)), hk(ggml_nbytes(K)), hv(ggml_nbytes(V)), hm(M ? ggml_nbytes(M) : 0);
+    CUDA_CHECK(cudaMemcpyAsync(out_gemm.data(), dst->data, nd * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(hq.data(), Q->data, hq.size(), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(hk.data(), K->data, hk.size(), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(hv.data(), V->data, hv.size(), cudaMemcpyDeviceToHost, st));
+    if (M) {
+        CUDA_CHECK(cudaMemcpyAsync(hm.data(), M->data, hm.size(), cudaMemcpyDeviceToHost, st));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    // (b) stock FA in place
+    ggml_cuda_flash_attn_ext_stock(ctx, dst);
+    CUDA_CHECK(cudaMemcpyAsync(out_stock.data(), dst->data, nd * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    // (c) forced reorder: key j of the rotated set = original key (j + rot) % nk
+    const int64_t rot = (nk / 2 + 37) % nk;
+    {
+        const int64_t mne0 = M ? M->ne[0] : 0, mne1 = M ? M->ne[1] : 0;
+        std::vector<half> rk(D * nk * HK), rv(D * nk * HK), rm(M ? mne0 * mne1 : 0);
+        for (int64_t h = 0; h < HK; ++h) {
+            for (int64_t j = 0; j < nk; ++j) {
+                const int64_t s = (j + rot) % nk;
+                std::memcpy(&rk[(h * nk + j) * D], hk.data() + s * K->nb[1] + h * K->nb[2], D * sizeof(half));
+                std::memcpy(&rv[(h * nk + j) * D], hv.data() + s * V->nb[1] + h * V->nb[2], D * sizeof(half));
+            }
+        }
+        for (int64_t r = 0; r < mne1; ++r) {
+            const half * src = (const half *) (hm.data() + r * M->nb[1]);
+            half * d = &rm[r * mne0];
+            for (int64_t j = 0; j < mne0; ++j) {
+                d[j] = j < nk ? src[(j + rot) % nk] : src[j];
+            }
+        }
+        ggml_cuda_pool_alloc<half>  dk(ctx.pool(), rk.size()), dv(ctx.pool(), rv.size());
+        ggml_cuda_pool_alloc<half>  dm(ctx.pool(), std::max<size_t>(rm.size(), 1));
+        ggml_cuda_pool_alloc<float> dd(ctx.pool(), nd);
+        CUDA_CHECK(cudaMemcpyAsync(dk.get(), rk.data(), rk.size() * sizeof(half), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(dv.get(), rv.data(), rv.size() * sizeof(half), cudaMemcpyHostToDevice, st));
+        if (M) {
+            CUDA_CHECK(cudaMemcpyAsync(dm.get(), rm.data(), rm.size() * sizeof(half), cudaMemcpyHostToDevice, st));
+        }
+        ggml_tensor tk = *K, tv = *V, tm = M ? *M : ggml_tensor{}, td = *dst;
+        tk.data = dk.get(); tk.view_src = nullptr; tk.view_offs = 0;
+        tk.nb[1] = D * sizeof(half); tk.nb[2] = tk.nb[1] * nk; tk.nb[3] = tk.nb[2] * HK;
+        tv.data = dv.get(); tv.view_src = nullptr; tv.view_offs = 0;
+        tv.nb[1] = D * sizeof(half); tv.nb[2] = tv.nb[1] * nk; tv.nb[3] = tv.nb[2] * HK;
+        if (M) {
+            tm.data = dm.get(); tm.view_src = nullptr; tm.view_offs = 0;
+            tm.nb[1] = mne0 * sizeof(half); tm.nb[2] = tm.nb[1] * mne1; tm.nb[3] = tm.nb[2] * M->ne[2];
+        }
+        td.data = dd.get(); td.view_src = nullptr; td.view_offs = 0;
+        td.src[1] = &tk; td.src[2] = &tv; td.src[3] = M ? &tm : nullptr;
+        ggml_cuda_flash_attn_ext_stock(ctx, &td);
+        CUDA_CHECK(cudaMemcpyAsync(out_reord.data(), dd.get(), nd * sizeof(float), cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+    }
+
+    // restore the GEMM result: the graph continues on the GEMM output
+    CUDA_CHECK(cudaMemcpyAsync(dst->data, out_gemm.data(), nd * sizeof(float), cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    // FP64 reference on sampled rows (evenly spaced, first and last included)
+    static const int rows_env = [] {
+        const char * v = std::getenv("GGML_CUDA_FA_GEMM_CHECK_ROWS");
+        return v ? std::max(1, std::atoi(v)) : 16;
+    }();
+    std::vector<int64_t> rows;
+    const int64_t nr = std::min<int64_t>(rows_env, nq);
+    for (int64_t i = 0; i < nr; ++i) {
+        rows.push_back(nr == 1 ? nq - 1 : (i * (nq - 1)) / (nr - 1));
+    }
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    const int64_t nrows = rows.size();
+    std::vector<double> ref(nrows * HQ * D, 0.0);
+    std::vector<int64_t> nfin(nrows, 0);
+    std::vector<char> empty(nrows * HQ, 0);
+    auto work = [&](int64_t t0, int64_t t1) {
+        std::vector<double> qd(D), s(nk), acc(D);
+        std::vector<int32_t> idx(nk);
+        for (int64_t t = t0; t < t1; ++t) {
+            const int64_t ri = t / HQ, h = t % HQ, q = rows[ri], hk_i = h / (HQ / HK);
+            const float * qp = (const float *) (hq.data() + q * Q->nb[1] + h * Q->nb[2]);
+            for (int64_t d = 0; d < D; ++d) { qd[d] = qp[d]; }
+            const half * mrow = M ? (const half *) (hm.data() + q * M->nb[1]) : nullptr;
+            int64_t n = 0;
+            double mx = -INFINITY;
+            for (int64_t j = 0; j < nk; ++j) {
+                const double mv = mrow ? (double) __half2float(mrow[j]) : 0.0;
+                if (!std::isfinite(mv)) { continue; }
+                const half * kp = (const half *) (hk.data() + j * K->nb[1] + hk_i * K->nb[2]);
+                double dot = 0.0;
+                for (int64_t d = 0; d < D; ++d) { dot += qd[d] * (double) __half2float(kp[d]); }
+                const double v = dot * (double) scale + mv;
+                s[n] = v; idx[n] = (int32_t) j; ++n;
+                mx = std::max(mx, v);
+            }
+            if (h == 0) { nfin[ri] = n; }
+            if (n == 0) { empty[t] = 1; continue; }
+            double sum = 0.0;
+            std::fill(acc.begin(), acc.end(), 0.0);
+            for (int64_t i = 0; i < n; ++i) {
+                const double p = std::exp(s[i] - mx);
+                sum += p;
+                const half * vp = (const half *) (hv.data() + idx[i] * V->nb[1] + hk_i * V->nb[2]);
+                for (int64_t d = 0; d < D; ++d) { acc[d] += p * (double) __half2float(vp[d]); }
+            }
+            for (int64_t d = 0; d < D; ++d) { ref[t * D + d] = acc[d] / sum; }
+        }
+    };
+    {
+        const int64_t tasks = nrows * HQ;
+        const int64_t hw = std::max<int64_t>(1, (int64_t) std::thread::hardware_concurrency());
+        const int64_t nt = std::max<int64_t>(1, std::min<int64_t>({ tasks, (int64_t) 8, hw }));
+        std::vector<std::thread> th;
+        for (int64_t w = 0; w < nt; ++w) {
+            th.emplace_back(work, (tasks * w) / nt, (tasks * (w + 1)) / nt);
+        }
+        for (auto & t : th) { t.join(); }
+    }
+    auto measure = [&](const std::vector<float> & x) {
+        ggml_cuda_fa_check_err e;
+        for (int64_t t = 0; t < nrows * HQ; ++t) {
+            if (empty[t]) { continue; }
+            const int64_t q = rows[t / HQ], h = t % HQ;
+            const double * r = &ref[t * D];
+            double rmax = 0.0;
+            for (int64_t d = 0; d < D; ++d) { rmax = std::max(rmax, std::fabs(r[d])); }
+            if (rmax == 0.0) { rmax = 1.0; }
+            const float * xv = &x[(q * HQ + h) * D];
+            for (int64_t d = 0; d < D; ++d) {
+                if (!std::isfinite(xv[d])) { e.finite = false; continue; }
+                const double a = std::fabs((double) xv[d] - r[d]);
+                e.max_abs = std::max(e.max_abs, a);
+                e.max_rel = std::max(e.max_rel, a / rmax);
+                e.sum_rel += a / rmax;
+                ++e.n;
+            }
+        }
+        return e;
+    };
+    const ggml_cuda_fa_check_err eg = measure(out_gemm), es = measure(out_stock), er = measure(out_reord);
+    double gs_abs = 0.0;
+    for (size_t k = 0; k < nd; ++k) { gs_abs = std::max(gs_abs, (double) std::fabs(out_gemm[k] - out_stock[k])); }
+    int64_t fin_min = INT64_MAX, fin_max = 0;
+    for (int64_t i = 0; i < nrows; ++i) { fin_min = std::min(fin_min, nfin[i]); fin_max = std::max(fin_max, nfin[i]); }
+    int64_t n_empty = 0;
+    for (char c : empty) { n_empty += c; }
+    static int call = 0;
+    ++call;
+    auto mean = [](const ggml_cuda_fa_check_err & e) { return e.n ? e.sum_rel / (double) e.n : 0.0; };
+    fprintf(stderr,
+        "occamy_fa_gemm CHECK call=%d node=%s q=%lld k=%lld n_kv_max=%d mask=%d fused=%d rows=%lld finite_keys=%lld..%lld empty=%lld rot=%lld | "
+        "gemm max_rel=%.3e mean_rel=%.3e max_abs=%.3e fin=%d | stock max_rel=%.3e mean_rel=%.3e max_abs=%.3e fin=%d | "
+        "reorder max_rel=%.3e mean_rel=%.3e max_abs=%.3e fin=%d | gemm-vs-stock all max_abs=%.3e\n",
+        call, dst->name, (long long) nq, (long long) nk, (int) n_kv_max, (int) (M != nullptr), (int) occamy_fa_gemm_fused_enabled(),
+        (long long) nrows, (long long) (fin_min == INT64_MAX ? 0 : fin_min), (long long) fin_max, (long long) n_empty, (long long) rot,
+        eg.max_rel, mean(eg), eg.max_abs, (int) eg.finite, es.max_rel, mean(es), es.max_abs, (int) es.finite,
+        er.max_rel, mean(er), er.max_abs, (int) er.finite, gs_abs);
+    fflush(stderr);
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     if (ggml_cuda_flash_attn_ext_maxwell_gemm(ctx, dst)) {
+        if (ggml_cuda_fa_gemm_check_budget > 0) {
+            --ggml_cuda_fa_gemm_check_budget;
+            ggml_cuda_fa_gemm_check(ctx, dst);
+        }
         return;
     }
     // Track F: occamy GQA split-K decode kernel (env-gated, default off)
