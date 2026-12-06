@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Start llama-server with the recommended Qwen4-35B-A3B flags on a Maxwell sm_52 24 GB GPU.
 # Usage: scripts/qwen4/run-server.sh /path/to/Qwen4-35B-A3B-...-00001-of-00002.gguf [extra llama-server args]
-# Env: BIN (dir with llama-server + libs, default ./out-qwen4)  PORT (8080)  NP (1)  CTX (8192)
-#      MTP=1 enables the MTP draft head (draft-n-max 1; single-request use only)
+# Defaults are the certified config (docs/qwen4/README.md): 2 slots, 96k per slot, K cache q8_0, GDN Q4 on.
+# Env: BIN (dir with llama-server + libs, default ./out-qwen4)  PORT (8080)  NP (2)  CTX (196608 total, = 96k per slot at NP=2)
+#      KV_K (q8_0) / KV_V (f16) cache types; f16 K at 96k per slot and q8_0 K at 128k per slot do not fit in 24 GB
+#      MTP=1 enables the MTP draft head (draft-n-max 1; optional, single-request use only)
+#      FA_SPARSE=1 sets GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=1 (optional prefill speed-up, +15% at 32k; default off)
+#      GDN Q4 is on by default in this build; export GGML_CUDA_OCCAMY_GDN_Q4=0 to opt out
 #      ENGRAM_CPU=1 (default) keeps per_layer_token_embd on the CPU (mmap)  CUDA_VISIBLE_DEVICES as usual
+#      HOST_ADDR (localhost) listen address
+# Long-context use reaches 80 C on this card; the certification ran with a 225 W power limit (set it outside this script).
 set -euo pipefail
 MODEL=${1:?model path (first shard)}; shift || true
-BIN=${BIN:-./out-qwen4}; PORT=${PORT:-8080}; NP=${NP:-1}; CTX=${CTX:-8192}
+BIN=${BIN:-./out-qwen4}; PORT=${PORT:-8080}; NP=${NP:-2}; CTX=${CTX:-196608}
+HOST_ADDR=${HOST_ADDR:-localhost}; KV_K=${KV_K:-q8_0}; KV_V=${KV_V:-f16}
 export LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # Fused-kernel env set used for the measurements in docs/qwen4/RESULTS.md (Maxwell sm_52 paths).
 for kv in GGML_CUDA_MOE_DOWNX=1 GGML_CUDA_MOE_DOWNH=2 GGML_CUDA_OCCAMY_GDN_QKREUSE=1 GGML_CUDA_OCCAMY_GDN_PCSHARE=1 \
@@ -21,7 +28,8 @@ for kv in GGML_CUDA_MOE_DOWNX=1 GGML_CUDA_MOE_DOWNH=2 GGML_CUDA_OCCAMY_GDN_QKREU
   k=${kv%%=*}; [ -n "${!k+x}" ] || export "${kv?}"   # caller overrides win
 done
 ARGS=(-m "$MODEL" -ngl 999 -np "$NP" -c "$CTX" -b 2048 -ub 2048 --mixed-batch-size 1024 --prefill-single-stream
-      -fa on --host 127.0.0.1 --port "$PORT" --jinja --metrics)
+      -fa on -ctk "$KV_K" -ctv "$KV_V" --host "$HOST_ADDR" --port "$PORT" --jinja --metrics)
 [ "${ENGRAM_CPU:-1}" = 1 ] && ARGS+=(-ot per_layer_token_embd=CPU)
+[ "${FA_SPARSE:-0}" = 1 ] && export GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=1
 [ "${MTP:-0}" = 1 ] && ARGS+=(--spec-type draft-mtp --spec-draft-n-max 1)
 exec "$BIN/llama-server" "${ARGS[@]}" "$@"

@@ -92,4 +92,42 @@ Verdict: on vs off is within the baseline's own run-to-run noise.
 |---|---|
 | contents | GDN Q4 default on, top-k mask off by default |
 | link check | all 35 undefined ggml symbols in the CUDA backend resolve |
-| run results | TODO (pending certification) |
+| run results | see R8 |
+| final cert build | 45efaf9 = c8e5b5c (N8 merge) + opt-in FA GEMM sparse + its FP64 check mode |
+
+## R8 Certification results (build 45efaf9; G5-G7 on parent c8e5b5c)
+
+Power limit is stated per row: 225 W rows are capped and not comparable to 250 W rows.
+
+| gate | result | numbers | power |
+|---|---|---|---|
+| G1 | PASS | Q4_0 requant 19.7 GiB, tg 40-43, pp 457-469; UD-Q4_K_M 22.5 GiB, tg 32, pp 310-316 | 225 W |
+| G2/G3 single request | PASS | reference tg 38.1-38.6 / 37.0-37.6 (short / 2.9k); cert GDN Q4 42.9-43.0 / 41.4-41.6 (+11%); GDN Q4 off equals reference tokens | 250 W (parent), 225 W repeat matches |
+| G3 np2 -c 69632, per sequence | PASS | 2.9k: 31.8 vs 28.1 off (250 W); on 45efaf9, 2.9k 31.9 vs 28.0 and 32k 26.0 vs 23.4 (225 W); aggregate at 32k 48.5 vs 43.9 t/s | 250 W / 225 W |
+| MTP draft 1 | tokens identical to reference | tg 46.2 short / 44.5-44.9 at 2.9k, acceptance 53/73 and 49/71, speed equal to reference | 225 W |
+| G4 KL vs CPU (3 prompts x 63 positions) | PASS | decode: cert 0.0378, reference 0.0359 (top-1 94.2 / 91.0%); prefill 0.0370 vs 0.0368. Perplexity 3.3362, KLD < 5e-7 (that fixture does not fire GDN Q4) | 225 W |
+| G5 -np 2, 2 x 90k needles | PASS | K q8_0 / V f16 and K q8_0 / V q8_0 fit (peak 24.3 GiB) and retrieve both needles; f16 96k and q8_0 K 128k out of memory at load | 225 W |
+| G6 soak | PASS | 30 min, K q8_0, 2 x 98k slots, 252 requests, 0 errors, max 78 C | 225 W |
+| G7 Qwen3.6 | PASS | within 1%: tg short 88.1 / 89.5 vs 87.5 / 89.2, 2.9k 85.8 vs 86.8-87.3, np2 54.4 per sequence both; tokens identical | 250 W |
+
+Notes: the early certification attempts at 250 W were stopped by the 80 C thermal guard; the 225 W cap fixed that. Long-prefill nondeterminism (N14/N15/N18): the 6.9k prompt varies per request and per process on Qwen4 only; with the MoE fusion group plus graph-optimize reordering disabled 9/9 runs are identical, with the GDN group and reordering disabled they are not. Fix pending.
+
+## R9 FA GEMM sparse (opt-in)
+
+| item | result |
+|---|---|
+| why it did not engage | Qwen4 QSA attention passes a sparse key-count hint (`n_kv_max`) that the GEMM path guard rejected; `GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=1` accepts it (the mask stays authoritative) |
+| speed | pp 32k 336-338 -> 385-388 (+14.6%); 6.9k +0.3% (noise); 2.9k flat; tg flat |
+| FP64 check (40 real Qwen4 nodes) | mean relative error GEMM 1.13e-7, stock 1.07e-7, reorder floor 1.25e-7; within the floor on 39 of 40 nodes |
+| synthetic check (test-backend-ops shapes) | GEMM 1.15x-1.27x stock mean error, all at FP32 rounding scale (1e-7 to 5e-7) |
+| Qwen3.6 | tokens identical on vs off, 0 sparse calls |
+| not tested | sparse flag at 2 x 96k |
+
+## R10 GDN Q4 multi-sequence
+
+| arm | result |
+|---|---|
+| fires | 30 windows per decode step at 1, 2, 3 and 4 sequences |
+| np2 per-sequence tg | +12.1% at 2.9k (28.2 -> 31.5), +11.3% at 32k (23.3 -> 25.9) |
+| KL on vs off (2 sequences) | mean 1.2e-2, floor 0 |
+| FP64 qkv GEMV, 2 / 3 / 4 sequences | fused 0.6-6.1e-6 vs stock 2.7e-3 to 2.65e-2 |
