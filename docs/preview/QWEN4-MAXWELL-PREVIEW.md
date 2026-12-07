@@ -1,0 +1,65 @@
+# Qwen4-35B-A3B on Maxwell: community test preview
+
+**Experimental, source-only.** This is a separate Qwen4 test track, not a replacement for the [stable Occamy/Qwen3.6 release](https://github.com/average-user-887/llamaxwell-35/releases/tag/r3-v5-20261126). No weights, installers, or new prebuilt binaries are included.
+
+We want independent load, memory, output and speed reports, especially from cards other than our Quadro M6000 24 GB. Negative results count. If a smaller card cannot load the model, a device-detection or load-limit report is useful; do not download 35B weights just to test device detection.
+
+| Hardware | What we know |
+| --- | --- |
+| Quadro M6000 24 GB, Linux/CUDA 12.8 | Maintainer-reported runs and caveats in [pinned R1/R2/R8 results](https://github.com/average-user-887/llamaxwell-35/blob/3b88f68111a2723af781302c503c8775d89175c9/docs/qwen4/RESULTS.md). Independent reproduction pending. |
+| M6000 12 GB, Maxwell Titan X, M5000/M40/M60, GTX 980 Ti/980/970 | Candidates for validation, not claims of support or all-GPU fit. Report actual VRAM per GPU; dual-GPU board memory is not one pool. |
+| GTX 750 Ti and other sm_50 devices | Out of scope for this sm_52 source-build recipe. Confirm your card in [NVIDIA's legacy compute capability table](https://developer.nvidia.com/cuda/gpus/legacy). |
+
+### What the published measurements do and don't say
+
+- The M6000 report shows roughly **32 generated tokens/s** on the **UD-Q4_K_M** artifact. Its approximately **43 vs 38 generated tokens/s** short single-request GDN on/off comparison is from a **separate Q4_0 head-q40 double-quantized speed fixture**, not the UD weight or an IFEval/BFCL result.
+- GDN fusion changes some greedy output. MTP depth 1 improved short decode in its own comparison but changed greedy tokens vs MTP off; at 32K with two concurrent requests it did not provide a throughput win in the reported baseline. Do not add the two speedups together.
+- Long-prefill output has varied between identical greedy requests. Do not use the test preview as a production upgrade, quality-match claim, or VRAM guarantee. Report prefill and decode separately; matching emitted tokens isn't a quality benchmark.
+- The checkout below is the public source/docs pin. Published benchmark notes also name local build IDs; this guide does not assert that a fresh build has the same binary hash.
+
+### 1. Build or report device detection
+
+Use a Linux x86-64 host with a driver that supports your card and the CUDA 12.8 runtime, or an equivalent lab setup. The build helper uses Docker and the CUDA 12.8.1 Ubuntu 24.04 image; runtime dependencies must be compatible with the host. Review the build script first. The Python smoke script below needs only the standard library. Work in a fresh checkout so build output cannot mix with another revision.
+
+```bash
+git clone https://github.com/average-user-887/llamaxwell-35.git
+cd llamaxwell-35
+git checkout --detach 3b88f68111a2723af781302c503c8775d89175c9
+git rev-parse HEAD
+bash scripts/qwen4/build.sh
+LD_LIBRARY_PATH="$PWD/out-qwen4${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  ./out-qwen4/llama-server --list-devices
+sha256sum out-qwen4/llama-server out-qwen4/libggml-cuda.so
+```
+
+If detection fails, report the first relevant error and toolchain. Don't expose the server outside your own machine, alter GPU power limits, or make driver/firmware changes just for this test.
+
+### 2. Short baseline, then change one switch
+
+Bring your own compatible full GGUF, including all shards and the Engram shard if separate. Record the quant and all shard hashes. Start with one slot, a short context and all optional Qwen4 experiment flags below off. Only attempt the full-GPU launch on a card with sufficient memory. For lower VRAM, build/device detection alone is enough; if you already have a working partial-offload setup, report the **actual** offload and context separately, not as the full-GPU baseline.
+
+```bash
+MODEL=/path/to/first-model-shard.gguf
+NP=1 CTX=8192 HOST_ADDR=127.0.0.1 PORT=8080 MTP=0 FA_SPARSE=0 \
+GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=0 GGML_CUDA_OCCAMY_GDN_Q4=0 \
+GGML_CUDA_OCCAMY_MOE_HC=0 GGML_CUDA_OCCAMY_MOE_HC_Q8=0 LLAMA_QSA_TOP_K_MASK=0 \
+  bash scripts/qwen4/run-server.sh "$MODEL" --spec-type none
+```
+
+From another terminal, with the smoke script downloaded from this guide's directory:
+
+```bash
+python3 qwen4-smoke.py > baseline.json
+```
+
+The script generates three uncached greedy responses on one fixed, public prompt. Compare the three output token hashes within each arm first. If you have the **Q4_0 speed fixture** and want the GDN comparison, restart with only `GGML_CUDA_OCCAMY_GDN_Q4=1` changed and save `gdn-on.json`. Report if the fused path actually dispatched; if you cannot verify dispatch, label it “flag on, dispatch unknown.” For MTP, use a separate arm, with GDN still off and the same model/slot/context; set `MTP=1` and remove the explicit `--spec-type none`. These comparisons measure a short smoke workload, not the longer prompts in the maintainer’s tables. If fewer than 64 tokens were emitted, report that rather than silently dropping the sample.
+
+### 3. Report one machine per result
+
+Open a [GitHub issue](https://github.com/average-user-887/llamaxwell-35/issues/new) using the [report checklist](QWEN4-MAXWELL-REPORT.md). If reporting an OOM, distinguish build, device detection, model load, prefill and generation. Include the first relevant error and GPU memory at that point. Post sanitized measurements or public-prompt JSON only; remove hostnames, file paths containing names, environment dumps, serial numbers, credentials and private prompts. Do not upload weights.
+
+### Draft GitHub release notes
+
+**Title:** Qwen4-35B-A3B on Maxwell sm_52 — community test preview
+
+**Summary:** Source-build instructions, three-request loopback smoke test, and a reporting checklist for Maxwell hardware. The existing stable release is unchanged. Current performance is maintainer-reported for a 24 GB M6000; smaller cards and other environments are validation targets. No quality equivalence or prebuilt artifact is claimed. If packaging binaries later, require a clean rebuild, exact source and dependency pins, executable/library SHA-256, and an independent GPU smoke receipt. Keep the release marked pre-release.

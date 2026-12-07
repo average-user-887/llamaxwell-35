@@ -6,6 +6,10 @@ Bring your own compatible GGUF model.
 
 ---
 
+## Qwen4 community test preview
+
+Trying Qwen4-35B-A3B on Maxwell? Start with the [source-only tester guide](docs/preview/QWEN4-MAXWELL-PREVIEW.md). The 24 GB M6000 measurements are the starting point; other cards are unverified, and build or OOM reports are welcome. This is separate from the stable Occamy/Qwen3.6 release.
+
 ## R3 v5
 
 - The default `mtp` launcher uses native MTP1, one slot, 84,224 context cells, F16 cache, and `-ub 1024`. The Linux x86-64 package uses CUDA 12.8 and ships the exact host and CUDA libraries used in the matched v5 benchmarks.
