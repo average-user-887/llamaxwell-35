@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Maxwell: community test preview
 
-**Experimental, source-only.** This is a separate Qwen4 test track, not a replacement for the [stable Occamy/Qwen3.6 release](https://github.com/average-user-887/llamaxwell-35/releases/tag/r3-v5-20261126). No weights, installers, or new prebuilt binaries are included.
+**Experimental, source-only.** This is a separate Qwen4 test track, not a replacement for the [stable Occamy/Qwen3.6 release](https://github.com/average-user-887/llamaxwell-35/releases/tag/r3-v5-20261126). No weights, installer, or new prebuilt binary is included for Qwen4. The stable R3 package has an installer for Occamy/Qwen3.6; it is not the Qwen4 package.
 
 We want independent load, memory, output and speed reports, especially from cards other than our Quadro M6000 24 GB. Negative results count. If a smaller card cannot load the model, a device-detection or load-limit report is useful; do not download 35B weights just to test device detection.
 
@@ -12,39 +12,44 @@ We want independent load, memory, output and speed reports, especially from card
 
 ### What the published measurements do and don't say
 
-- The M6000 report shows roughly **32 generated tokens/s** on the **UD-Q4_K_M** artifact. Its approximately **43 vs 38 generated tokens/s** short single-request GDN on/off comparison is from a **separate Q4_0 head-q40 double-quantized speed fixture**, not the UD weight or an IFEval/BFCL result.
+**Placement on the tested 24 GB M6000:** the transformer blocks (including the MoE layers) run on CUDA. The launcher explicitly keeps the separate per-layer Engram embedding table host-mapped; its lookup runs on the CPU. Input-class tensors are placed on CPU by the pinned loader. This is **not** an all-tensors-in-VRAM or zero-CPU-offload claim. `-ngl 999` alone does not establish tensor placement. See the [launcher](https://github.com/average-user-887/llamaxwell-35/blob/3b88f68111a2723af781302c503c8775d89175c9/scripts/qwen4/run-server.sh#L29-L35), [loader](https://github.com/average-user-887/llamaxwell-35/blob/3b88f68111a2723af781302c503c8775d89175c9/src/llama-model.cpp#L1661-L1672), and the R1 graph receipt.
+
+- The M6000 report shows roughly **32 generated tokens/s** on the **UD-Q4_K_M** artifact. The receipt reports about **22.1 GiB** loaded at 1 slot / 4k and **22.5 GiB** at 2 slots / 16k, excluding host memory. Its approximately **43 vs 38 generated tokens/s** short single-request GDN on/off comparison is from a **separate Q4_0 head-q40 double-quantized speed fixture**, not the UD weight or an IFEval/BFCL result.
 - GDN fusion changes some greedy output. MTP depth 1 improved short decode in its own comparison but changed greedy tokens vs MTP off; at 32K with two concurrent requests it did not provide a throughput win in the reported baseline. Do not add the two speedups together.
 - Long-prefill output has varied between identical greedy requests. Do not use the test preview as a production upgrade, quality-match claim, or VRAM guarantee. Report prefill and decode separately; matching emitted tokens isn't a quality benchmark.
 - The checkout below is the public source/docs pin. Published benchmark notes also name local build IDs; this guide does not assert that a fresh build has the same binary hash.
 
 ### 1. Build or report device detection
 
-Use a Linux x86-64 host with a driver that supports your card and the CUDA 12.8 runtime, or an equivalent lab setup. The build helper uses Docker and the CUDA 12.8.1 Ubuntu 24.04 image; runtime dependencies must be compatible with the host. Review the build script first. The Python smoke script below needs only the standard library. Work in a fresh checkout so build output cannot mix with another revision.
+Use Linux x86-64, a driver compatible with your Maxwell card and CUDA 12.8, Docker, Git, and Python 3 for the smoke script. The build helper uses the CUDA 12.8.1 Ubuntu 24.04 image and GCC 14. Prefer a compatible Ubuntu 24.04 host or userspace for the first reproduction; Docker building the binary does not supply the host's runtime dependencies. Review the source and build helper before running them. The Python smoke script below needs only the standard library. Work in a fresh checkout so build output cannot mix with another revision.
 
 ```bash
 git clone https://github.com/average-user-887/llamaxwell-35.git
 cd llamaxwell-35
 git checkout --detach 3b88f68111a2723af781302c503c8775d89175c9
 git rev-parse HEAD
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 bash scripts/qwen4/build.sh
 LD_LIBRARY_PATH="$PWD/out-qwen4${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   ./out-qwen4/llama-server --list-devices
 sha256sum out-qwen4/llama-server out-qwen4/libggml-cuda.so
 ```
 
-If detection fails, report the first relevant error and toolchain. Don't expose the server outside your own machine, alter GPU power limits, or make driver/firmware changes just for this test.
+If detection fails, report the first relevant error and toolchain. A successful device list confirms backend/device discovery only, not GGUF loading or kernel parity. If the binary reports a missing GLIBC, GLIBCXX, CUDA, or OpenSSL library, record that failure; do not use the stable Occamy binary as a substitute. Don't expose the server outside your own machine, alter GPU power limits, or make driver/firmware changes just for this test.
 
 ### 2. Short baseline, then change one switch
 
-Bring your own compatible full GGUF, including all shards and the Engram shard if separate. Record the quant and all shard hashes. Start with one slot, a short context and all optional Qwen4 experiment flags below off. Only attempt the full-GPU launch on a card with sufficient memory. For lower VRAM, build/device detection alone is enough; if you already have a working partial-offload setup, report the **actual** offload and context separately, not as the full-GPU baseline.
+Bring a compatible Qwen4 GGUF split containing the Engram weights and every required shard; pass the first model shard to the launcher. Do not assume a separately packaged Engram can be loaded by this pinned recipe. Record the exact quant, artifact revision and every shard hash. Start with one slot and a short context. The command keeps the launcher's shared Maxwell defaults and turns off the listed experimental toggles. The intended placement is GPU transformer blocks and host-mapped Engram. For lower-VRAM cards, device detection alone is enough; partial-offload runs should be reported separately.
 
 ```bash
 MODEL=/path/to/first-model-shard.gguf
-NP=1 CTX=8192 HOST_ADDR=127.0.0.1 PORT=8080 MTP=0 FA_SPARSE=0 \
+ENGRAM_CPU=1 NP=1 CTX=8192 HOST_ADDR=127.0.0.1 PORT=8080 MTP=0 FA_SPARSE=0 \
 GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=0 GGML_CUDA_OCCAMY_GDN_Q4=0 \
 GGML_CUDA_OCCAMY_MOE_HC=0 GGML_CUDA_OCCAMY_MOE_HC_Q8=0 LLAMA_QSA_TOP_K_MASK=0 \
   bash scripts/qwen4/run-server.sh "$MODEL" --spec-type none
 ```
+
+Check the local startup log for CUDA device/architecture, offloaded layers versus total layers, and CPU/GPU model buffers. Record the CPU Engram lookup separately from decoder and expert placement. Record peak device VRAM and host memory separately with units and measurement method. If transformer layers or experts fell back to the CPU, classify it as a different arm. Keep full logs local and share only sanitized excerpts.
 
 From another terminal, with the smoke script downloaded from this guide's directory:
 
@@ -62,4 +67,4 @@ Open a [GitHub issue](https://github.com/average-user-887/llamaxwell-35/issues/n
 
 **Title:** Qwen4-35B-A3B on Maxwell sm_52 — community test preview
 
-**Summary:** Source-build instructions, three-request loopback smoke test, and a reporting checklist for Maxwell hardware. The existing stable release is unchanged. Current performance is maintainer-reported for a 24 GB M6000; smaller cards and other environments are validation targets. No quality equivalence or prebuilt artifact is claimed. If packaging binaries later, require a clean rebuild, exact source and dependency pins, executable/library SHA-256, and an independent GPU smoke receipt. Keep the release marked pre-release.
+**Summary:** Source-build instructions, three-request loopback smoke test, and a reporting checklist for Maxwell hardware. The existing stable release is unchanged. Current performance is maintainer-reported for a 24 GB M6000; smaller cards and other environments are validation targets. No quality equivalence, all-tensor CUDA residency, or prebuilt Qwen4 artifact is claimed. If packaging binaries later, require a clean rebuild, exact source and dependency pins, executable/library SHA-256, and an independent GPU smoke receipt. Keep the release marked pre-release.
