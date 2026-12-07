@@ -1,6 +1,6 @@
 # LlamaXwell-35
 
-**Custom llama.cpp CUDA kernels for NVIDIA Maxwell (sm_52).** Built for our own 24 GB Quadro M6000, now shared so other Maxwell owners can test what carries over. Linux x86-64, CUDA 12.8; bring your own GGUF.
+**120+ generated tokens per second on Maxwell, with a 35B-A3B model.** We built LlamaXwell for our 24 GB Quadro M6000, writing custom CUDA kernels for expert decoding, Gated DeltaNet and attention on `sm_52`. Now we’re sharing it so other Maxwell owners can see what carries over. Linux x86-64, CUDA 12.8; bring your own GGUF.
 
 | Start here | What's available | Where to go |
 | --- | --- | --- |
@@ -10,22 +10,13 @@
 
 ## What we have measured
 
-**Occamy crossed 120 generated tok/s on a 24 GB Quadro M6000.** At 2K with a warm prefix, original R3 measured **120.08 tok/s with MTP1 vs 87.94 tok/s with speculation off (+36.5%)**. Its optional Q8C profile measured 121.32 tok/s, and the later v14 review build measured 122.69–122.86 tok/s. [Original R3 results](https://github.com/average-user-887/llamaxwell-35/blob/14040bb400239647bbeff2531298d519e7119de6/docs/DEPLOY.md) · [v14 review receipts](https://github.com/average-user-887/llamaxwell-35/blob/14040bb400239647bbeff2531298d519e7119de6/benches/llamaxwell-35/r3-v14/README.md)
+| Workload on a 24 GB Quadro M6000 | Measured generation | Setup |
+| --- | ---: | --- |
+| Occamy / Qwen3.6 35B-A3B | **120.08 tok/s** | Original R3, MTP1, warm 2K prompt. [R3 results](https://github.com/average-user-887/llamaxwell-35/blob/14040bb400239647bbeff2531298d519e7119de6/docs/DEPLOY.md) |
+| Occamy / Qwen3.6 35B-A3B | **122.69–122.86 tok/s** | v14 review build, MTP1, warm 2K prompt. [v14 receipts](https://github.com/average-user-887/llamaxwell-35/blob/14040bb400239647bbeff2531298d519e7119de6/benches/llamaxwell-35/r3-v14/README.md) |
+| Qwen4-35B-A3B | **~32 tok/s** | UD-Q4_K_M source preview, one slot at 4K, 22.1 GiB loaded. [Qwen4 receipts](https://github.com/average-user-887/llamaxwell-35/blob/3b88f68111a2723af781302c503c8775d89175c9/docs/qwen4/RESULTS.md) |
 
-That +36.5% compares two profiles **within the fork**, not LlamaXwell against stock llama.cpp. Likewise, the +1.95–2.2% below is one v5 selector change with MTP already enabled on both sides. The Qwen4 rows use separate workloads and quantizations.
-
-![Three separate M6000 measurements: R3 v5 warm decode gain of 1.95–2.19%; Qwen4 UD-Q4_K_M measured 32 generated tokens/s; separate Q4_0 GDN fixture measured about 11% faster decode](docs/assets/maxwell-benchmarks.svg)
-
-*The Qwen4 chart's 22.5 GiB is the R8 G1 measurement; the 22.1 GiB row below is the separate one-slot 4K R1 measurement. Plot markers for R3 show the means of two runs; GDN whiskers show observed ranges, not confidence intervals.*
-
-| Workload | Result | Scope |
-| --- | --- | --- |
-| Occamy R3 MTP1, 16,384-token prompt | 108.16 / 108.12 → **110.27 / 110.23** generated tok/s | Warm v4-matched selector control vs v5; ~+1.95% |
-| Occamy R3 MTP1, 40,000-token prompt | 107.20 / 107.21 → **109.55 / 109.54** generated tok/s | Warm v4-matched selector control vs v5; ~+2.2% |
-| Qwen4, **UD-Q4_K_M**, one slot, 4K context | **~32 generated tok/s; 22.1 GiB** loaded | CUDA decoder/MoE, sparse host-mapped Engram lookup |
-| Qwen4, separate **Q4_0 head-q40 requant**, short single request | **38.1–38.6 → 42.9–43.0** generated tok/s | GDN Q4 off/on; different quant, greedy outputs can differ |
-
-The v5 selector test matched all 6,336 generated token IDs per arm in the published tests. That is a parity receipt for those cases, not a general quality guarantee. Qwen4 long-prefill output has varied between identical greedy requests; MTP and fused kernels are not additive speed claims. [R3 matched receipts](https://github.com/average-user-887/llamaxwell-35/blob/r3-v5-20261126/benches/llamaxwell-35/r3-v5/README.md) · [Qwen4 source measurements](https://github.com/average-user-887/llamaxwell-35/blob/3b88f68111a2723af781302c503c8775d89175c9/docs/qwen4/RESULTS.md)
+These are measured decode rates, not speedup claims against upstream llama.cpp. Occamy and Qwen4 use different models and settings. Warm-prefix decode is not cold prompt processing.
 
 ### What “fits” means for Qwen4
 
@@ -47,10 +38,10 @@ See the deployment guide for runtime dependencies, Docker, kernel verification, 
 
 ## Help test another Maxwell card
 
-Have a GTX 980/980 Ti, Maxwell Titan X, M6000 12 GB, M5000, M40, M60, or GTX 970? The useful question is **whether the optimization still helps on your card when the tested workload fits**. Use the same binary, quant, settings, and workload for off/on runs on each card. Keep results from different models or placements separate.
+Have a GTX 980/980 Ti, Maxwell Titan X, M6000 12 GB, M5000, M40, M60, or GTX 970? The useful question is **whether the optimization still helps on your card when the tested workload fits**. Report absolute speed first. If you also test stock llama.cpp, pin its commit and use the same GPU, GGUF, prompt, context, warm/cold state, MTP settings and tensor placement. Label any setting that cannot be matched.
 
 1. **Any compatible card:** build and check CUDA device detection. No model download needed for this.
-2. **Smaller card:** try the [optional pinned 4B smoke](docs/preview/QWEN4-MAXWELL-PREVIEW.md#4-optional-smaller-card-smoke-not-qwen4) or a known local GGUF that fits. Share device/load results and an off/on result only for kernels the workload actually exercises. That does not establish Qwen4 35B support.
+2. **Smaller card:** try the [optional pinned 4B smoke](docs/preview/QWEN4-MAXWELL-PREVIEW.md#4-optional-smaller-card-smoke-not-qwen4) or a known local GGUF that fits. Share device/load results and measured throughput. That does not establish Qwen4 35B support.
 3. **24 GB M6000 or an independently eligible rig:** use the pinned Qwen4 smoke and report VRAM, host placement, prefill and decode separately. A failure is useful; do not lower context or move experts to CPU without labeling the change as another setup.
 
 [Tester guide](docs/preview/QWEN4-MAXWELL-PREVIEW.md) · [Report template](docs/preview/QWEN4-MAXWELL-REPORT.md) · [Open a testing issue](https://github.com/average-user-887/llamaxwell-35/issues/new)
@@ -59,6 +50,8 @@ Share sanitized excerpts or the public-prompt smoke JSON only. No weights, priva
 
 <details>
 <summary>Kernel details and earlier R3 benchmarks</summary>
+
+[Development benchmark chart](docs/assets/maxwell-benchmarks.svg) · [Matched selector receipts](https://github.com/average-user-887/llamaxwell-35/blob/r3-v5-20261126/benches/llamaxwell-35/r3-v5/README.md)
 
 ### R3 v5 internals
 
