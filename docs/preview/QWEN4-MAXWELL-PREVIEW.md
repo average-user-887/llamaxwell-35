@@ -37,7 +37,7 @@ LD_LIBRARY_PATH="$PWD/out-qwen4${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   ldd out-qwen4/llama-server out-qwen4/libggml-cuda.so
 ```
 
-If detection fails, report the first relevant error and toolchain. Require the actual CUDA M6000 entry in the device list: exit code 0 alone is not proof. Confirm that there are no unresolved shared libraries. A successful device list confirms backend/device discovery only, not GGUF loading or kernel parity. If the binary reports a missing GLIBC, GLIBCXX, CUDA, or OpenSSL library, record that failure; do not use the stable Occamy binary as a substitute. Don't expose the server outside your own machine, alter GPU power limits, or make driver/firmware changes just for this test.
+If detection fails, report the first relevant error and toolchain. Require a CUDA entry for the exact NVIDIA GPU you expect to test: exit code 0 alone is not proof. M6000 24 GB is the reference device, not a requirement for device detection. Confirm that there are no unresolved shared libraries. A successful device list confirms backend/device discovery only, not GGUF loading or kernel parity. If the binary reports a missing GLIBC, GLIBCXX, CUDA, or OpenSSL library, record that failure; do not use the stable Occamy binary as a substitute. Don't expose the server outside your own machine, alter GPU power limits, or make driver/firmware changes just for this test.
 
 ### 2. Short baseline, then change one switch
 
@@ -54,7 +54,7 @@ Record the exact quant, artifact revision and every shard hash. Start with one s
 
 ```bash
 MODEL=./weights/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
-ENGRAM_CPU=1 NP=1 CTX=8192 HOST_ADDR=127.0.0.1 PORT=8080 MTP=0 FA_SPARSE=0 \
+ENGRAM_CPU=1 NP=1 CTX=4096 HOST_ADDR=127.0.0.1 PORT=8080 MTP=0 FA_SPARSE=0 \
 GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=0 GGML_CUDA_OCCAMY_GDN_Q4=0 \
 GGML_CUDA_OCCAMY_MOE_HC=0 GGML_CUDA_OCCAMY_MOE_HC_Q8=0 LLAMA_QSA_TOP_K_MASK=0 \
   bash scripts/qwen4/run-server.sh "$MODEL" --spec-type none
@@ -62,15 +62,22 @@ GGML_CUDA_OCCAMY_MOE_HC=0 GGML_CUDA_OCCAMY_MOE_HC_Q8=0 LLAMA_QSA_TOP_K_MASK=0 \
 
 Check the local startup log for CUDA device/architecture, offloaded layers versus total layers, and CPU/GPU model buffers. Record the CPU Engram lookup separately from decoder and expert placement. Record peak device VRAM and host memory separately with units and measurement method. If transformer layers or experts fell back to the CPU, classify it as a different arm. Keep full logs local and share only sanitized excerpts.
 
-From another terminal, with the smoke script downloaded from this guide's directory:
+From another terminal, download the checked smoke script at its exact public commit. It is not in the older source-build checkout.
 
 ```bash
+curl --fail --show-error --silent --location \
+  https://raw.githubusercontent.com/average-user-887/llamaxwell-35/0655a7d/docs/preview/qwen4-smoke.py \
+  --output qwen4-smoke.py
 python3 qwen4-smoke.py > baseline.json
 ```
 
 The script generates three uncached greedy responses on one fixed, public prompt. Compare the three output token hashes within each arm first. If you have the **Q4_0 speed fixture** and want the GDN comparison, restart with only `GGML_CUDA_OCCAMY_GDN_Q4=1` changed and save `gdn-on.json`. Report if the fused path actually dispatched; if you cannot verify dispatch, label it “flag on, dispatch unknown.” For MTP, use a separate arm, with GDN still off and the same model/slot/context; set `MTP=1` and remove the explicit `--spec-type none`. These comparisons measure a short smoke workload, not the longer prompts in the maintainer’s tables. If fewer than 64 tokens were emitted, report that rather than silently dropping the sample.
 
-### 3. Report one machine per result
+### 3. Compare two runs on the same card before comparing cards
+
+For speed comparisons, change one flag at a time. Use the same binary, file hashes, context, slots, KV types, batch, prompt, and warm/cold state. Record at least three repeats and both prefill and decode. If greedy token hashes differ, report the change; the smoke does not establish quality equivalence. If a smaller card cannot keep the same model's decoder and experts on the GPU, it can still give a useful device/load report. A smaller full-fit model is a separate workload, never a Qwen4 35B speed datapoint.
+
+### 4. Report one machine per result
 
 Open a [GitHub issue](https://github.com/average-user-887/llamaxwell-35/issues/new) using the [report checklist](QWEN4-MAXWELL-REPORT.md). If reporting an OOM, distinguish build, device detection, model load, prefill and generation. Include the first relevant error and GPU memory at that point. Post sanitized measurements or public-prompt JSON only; remove hostnames, file paths containing names, environment dumps, serial numbers, credentials and private prompts. Do not upload weights.
 
