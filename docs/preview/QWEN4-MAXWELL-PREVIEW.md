@@ -66,7 +66,7 @@ From another terminal, download the checked smoke script at its exact public com
 
 ```bash
 curl --fail --show-error --silent --location \
-  https://raw.githubusercontent.com/average-user-887/llamaxwell-35/0655a7d/docs/preview/qwen4-smoke.py \
+  https://raw.githubusercontent.com/average-user-887/llamaxwell-35/0655a7db682973832130d7f305810dd4c0a5dc12/docs/preview/qwen4-smoke.py \
   --output qwen4-smoke.py
 python3 qwen4-smoke.py > baseline.json
 ```
@@ -77,7 +77,23 @@ The script generates three uncached greedy responses on one fixed, public prompt
 
 For speed comparisons, change one flag at a time. Use the same binary, file hashes, context, slots, KV types, batch, prompt, and warm/cold state. Record at least three repeats and both prefill and decode. If greedy token hashes differ, report the change; the smoke does not establish quality equivalence. If a smaller card cannot keep the same model's decoder and experts on the GPU, it can still give a useful device/load report. A smaller full-fit model is a separate workload, never a Qwen4 35B speed datapoint.
 
-### 4. Report one machine per result
+### 4. Optional smaller-card smoke (not Qwen4)
+
+If you want one common smaller workload after device discovery, the [Qwen3.5-4B Q4_K_M candidate](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/9b57f22a6a894e8db976ae8cc55f794b3ad18b94/Qwen3.5-4B-Q4_K_M.gguf) is 2.74 GB on disk. This is a proposed test, not a released GTX 970 benchmark. Skip it if you're only reporting device discovery. Start with one visible card, the same source pin as above, and no experimental toggles. The sample below disables system auto-fitting: record an OOM if it occurs instead of silently shifting placement. Check the startup log anyway.
+
+```bash
+hf download unsloth/Qwen3.5-4B-GGUF Qwen3.5-4B-Q4_K_M.gguf \
+  --revision 9b57f22a6a894e8db976ae8cc55f794b3ad18b94 --local-dir ./weights/4b
+echo '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4  ./weights/4b/Qwen3.5-4B-Q4_K_M.gguf' | sha256sum -c
+LD_LIBRARY_PATH="$PWD/out-qwen4${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  ./out-qwen4/llama-server -m ./weights/4b/Qwen3.5-4B-Q4_K_M.gguf \
+  -ngl 999 --fit off -np 1 -c 1024 -b 128 -ub 128 -fa on --spec-type none \
+  --host 127.0.0.1 --port 8080
+```
+
+With only that server on port 8080, run the same loopback smoke script. This checks build/load/generation on a different architecture, not Qwen4 MoE or Qwen4 GDN speed. For cross-card comparisons, report the device, runtime revision, exact file, and actual placement; keep this workload separate from the 35B tests.
+
+### 5. Report one machine per result
 
 Open a [GitHub issue](https://github.com/average-user-887/llamaxwell-35/issues/new) using the [report checklist](QWEN4-MAXWELL-REPORT.md). If reporting an OOM, distinguish build, device detection, model load, prefill and generation. Include the first relevant error and GPU memory at that point. Post sanitized measurements or public-prompt JSON only; remove hostnames, file paths containing names, environment dumps, serial numbers, credentials and private prompts. Do not upload weights.
 
@@ -85,4 +101,4 @@ Open a [GitHub issue](https://github.com/average-user-887/llamaxwell-35/issues/n
 
 **Title:** Qwen4-35B-A3B on Maxwell sm_52 — community test preview
 
-**Summary:** Source-build instructions, three-request loopback smoke test, and a reporting checklist for Maxwell hardware. The existing stable release is unchanged. Current performance is maintainer-reported for a 24 GB M6000; smaller cards and other environments are validation targets. No quality equivalence, all-tensor CUDA residency, or prebuilt Qwen4 artifact is claimed. If packaging binaries later, require a clean rebuild, exact source and dependency pins, executable/library SHA-256, and an independent GPU smoke receipt. Keep any future Qwen4 release marked pre-release until those checks pass. The older GTX 970 result with a different model is not a Qwen4 35B fit, speed, or parity receipt.
+**Summary:** Source-build instructions, three-request loopback smoke test, and a reporting checklist for Maxwell hardware. The existing stable release is unchanged. Current performance is maintainer-reported for a 24 GB M6000; smaller cards and other environments are validation targets. No quality equivalence, all-tensor CUDA residency, or prebuilt Qwen4 artifact is claimed. If packaging binaries later, require a clean rebuild, exact source and dependency pins, executable/library SHA-256, and an independent GPU smoke receipt. Keep any future Qwen4 release marked pre-release until those checks pass. A GTX 970 load or speed test with a different model is not a Qwen4 35B fit, speed, or parity receipt.
