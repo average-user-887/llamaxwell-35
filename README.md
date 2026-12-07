@@ -1,16 +1,62 @@
-# llamaxwell-35
+# LlamaXwell-35
 
-Maxwell (`sm_52`) CUDA kernels and `llama.cpp` runtime for **Occamy 35B-A3B (`Qwen3.6-35B-A3B` / `Qwen3.5-MoE` + MTP1)** on the NVIDIA Quadro M6000 24 GB, based on `ggml-org/llama.cpp` `b11552`.
+**Custom llama.cpp CUDA kernels for NVIDIA Maxwell (sm_52).** Built for our own 24 GB Quadro M6000, now shared so other Maxwell owners can test what carries over. Linux x86-64, CUDA 12.8; bring your own GGUF.
 
-Bring your own compatible GGUF model.
+| Start here | What's available | Where to go |
+| --- | --- | --- |
+| **Stable: Occamy / Qwen3.6 35B-A3B** | R3 v5 x86-64 binary, runtime libraries, installer and checksums; measured on M6000 24 GB | [Download R3 v5](https://github.com/average-user-887/llamaxwell-35/releases/tag/r3-v5-20261126) · [Install](#install-stable-occamy--qwen36) |
+| **Qwen4-35B-A3B source preview** | Pinned build, two-shard Q4 candidate, smoke test and M6000 receipts. No Qwen4 binary release | [Build and reproduce](docs/preview/QWEN4-MAXWELL-PREVIEW.md) |
+| **Latest prerelease: Dec 4 warm replay review** | Experimental Occamy R3 CUDA overlays requiring the matching R3 host; not a standalone installer or a Qwen4 build | [Warm replay review](https://github.com/average-user-887/llamaxwell-35/releases/tag/warm-replay-review-20261204) |
 
----
+## What we have measured
 
-## Qwen4 community test preview
+All figures below are maintainer reports on a **24 GB Quadro M6000 or M6000-class sm_52 card**. The first rows measure a matched selector change in Occamy. The Qwen4 rows use separate workloads and quantizations; don't compare them as model rankings.
 
-Trying Qwen4-35B-A3B on Maxwell? Start with the [source-only tester guide](docs/preview/QWEN4-MAXWELL-PREVIEW.md). The 24 GB M6000 measurements are the starting point; other cards are unverified, and build or OOM reports are welcome. This is separate from the stable Occamy/Qwen3.6 release.
+![M6000 benchmark panels for the R3 selector and the separate Qwen4 workloads](docs/assets/maxwell-benchmarks.svg)
 
-## R3 v5
+| Workload | Result | Scope |
+| --- | --- | --- |
+| Occamy R3 MTP1, 16,384-token prompt | 108.16 / 108.12 → **110.27 / 110.23** generated tok/s | Warm v4-matched selector control vs v5; ~+1.95% |
+| Occamy R3 MTP1, 40,000-token prompt | 107.20 / 107.21 → **109.55 / 109.54** generated tok/s | Warm v4-matched selector control vs v5; ~+2.2% |
+| Qwen4, **UD-Q4_K_M**, one slot, 4K context | **~32 generated tok/s; 22.1 GiB** loaded | CUDA decoder/MoE, sparse host-mapped Engram lookup |
+| Qwen4, separate **Q4_0 head-q40 requant**, short single request | **38.1–38.6 → 42.9–43.0** generated tok/s | GDN Q4 off/on; different quant, greedy outputs can differ |
+
+R3 matched all 6,336 generated token IDs per arm in the published tests. That is a parity receipt for those cases, not a general quality guarantee. Qwen4 long-prefill output has varied between identical greedy requests; MTP and fused kernels are not additive speed claims. [R3 matched receipts](https://github.com/average-user-887/llamaxwell-35/blob/r3-v5-20261126/benches/llamaxwell-35/r3-v5/README.md) · [Qwen4 source measurements](https://github.com/average-user-887/llamaxwell-35/blob/3b88f68111a2723af781302c503c8775d89175c9/docs/qwen4/RESULTS.md)
+
+### What “fits” means for Qwen4
+
+On the measured 24 GB setup, the **decoder blocks and MoE experts run on CUDA**. The per-layer Engram table is mapped in host memory for sparse reads. This is **no CPU decoder/expert offload**, not an all-tensors-in-VRAM claim. Smaller-card CPU decoder/expert offload, cold storage performance, and 35B fit on cards below 24 GB are not established by these measurements.
+
+## Install: stable Occamy / Qwen3.6
+
+Download the archive and `SHA256SUMS` into the same directory. The commands below install as your current user and bind the server to `127.0.0.1:8080`. [R3 v5 release](https://github.com/average-user-887/llamaxwell-35/releases/tag/r3-v5-20261126)
+
+```bash
+sha256sum -c SHA256SUMS
+tar -xzf llamaxwell-35-r3-v5-linux-x86_64-sm52-cuda12.tar.gz
+cd llamaxwell-35-r3-v5-linux-x86_64-sm52-cuda12
+./install.sh --prefix "$HOME/.local/llamaxwell-35"
+"$HOME/.local/llamaxwell-35/llamaxwell-serve.sh" --model /path/to/occamy-1.0-Q4_0-headq40b-mtp.gguf
+```
+
+See the deployment guide for runtime dependencies, Docker, kernel verification, source builds, and rollback. [Deployment guide](https://github.com/average-user-887/llamaxwell-35/blob/r3-v5-20261126/docs/DEPLOY.md)
+
+## Help test another Maxwell card
+
+Have a GTX 980/980 Ti, Maxwell Titan X, M6000 12 GB, M5000, M40, M60, or GTX 970? The useful question is **whether the optimization still helps on your card when the tested workload fits**. Use the same binary, quant, settings, and workload for off/on runs on each card. Keep results from different models or placements separate.
+
+1. **Any compatible card:** build and check CUDA device detection. No model download needed for this.
+2. **Smaller card:** try a small GGUF that fits if you have one. Share device/load results and an off/on result only for kernels the workload actually exercises. That does not establish Qwen4 35B support.
+3. **24 GB M6000 or an independently eligible rig:** use the pinned Qwen4 smoke and report VRAM, host placement, prefill and decode separately. A failure is useful; do not lower context or move experts to CPU without labeling the change as another setup.
+
+[Tester guide](docs/preview/QWEN4-MAXWELL-PREVIEW.md) · [Report template](docs/preview/QWEN4-MAXWELL-REPORT.md) · [Open a testing issue](https://github.com/average-user-887/llamaxwell-35/issues/new)
+
+Share sanitized excerpts or the public-prompt smoke JSON only. No weights, private prompts, credentials, serials, hostnames, user paths, or raw environment dumps.
+
+<details>
+<summary>Kernel details and earlier R3 benchmarks</summary>
+
+### R3 v5 internals
 
 - The default `mtp` launcher uses native MTP1, one slot, 84,224 context cells, F16 cache, and `-ub 1024`. The Linux x86-64 package uses CUDA 12.8 and ships the exact host and CUDA libraries used in the matched v5 benchmarks.
 - Seven switches enable dense KQ masks, indexed KV tail trimming, Gate Q8X2, GDN TILE8, 48-column MoE tail tiles, fixed-stride sparse attention, and top-16 selection. Each accepts `0` as a rollback. The attention changes use two guarded padded-width bands of 16,640–19,456 and 40,192–43,264.
@@ -27,7 +73,7 @@ Trying Qwen4-35B-A3B on Maxwell? Start with the [source-only tester guide](docs/
 
 On the Quadro M6000 24 GB, the v5 selector raised 16K warm decode from 108.16 / 108.12 to **110.27 / 110.23 tok/s** and 40K from 107.20 / 107.21 to **109.55 / 109.54 tok/s**. The two matched comparisons toggled the selector against the v4 configuration and preserved all 6,336 generated token IDs, streamed text, cache counts, and MTP counts per arm. A separate 16,512-token held-out prompt matched 768 output IDs per arm. [R3 v5 benchmark receipts](https://github.com/average-user-887/llamaxwell-35/blob/r3-v5-20261126/benches/llamaxwell-35/r3-v5/README.md)
 
-## Earlier R3 Performance and Quality (2026-11-25)
+### Historical R3 performance and quality (Nov 25)
 
 The original R3 release reported the following figures on the Quadro M6000 24 GB. These historical workloads and quality evaluations use their original artifact and profile settings. [Original R3 release](https://github.com/average-user-887/llamaxwell-35/releases/tag/prod-r3-20261125)
 
@@ -39,22 +85,6 @@ The original R3 release reported the following figures on the Quadro M6000 24 GB
 
 The original R3 two-slot test at `-ub 2048` passed up to `-c 155648` on 24 GB VRAM, with 24,415 MiB peak usage. At `-c 147456` it used 24,207 MiB. At `-c 157696` it ran out of memory. Use `-ub 1024` for `2 x 84224`.
 
-## Quickstart
+</details>
 
-Download the archive and `SHA256SUMS` into the same directory. The commands below install as your current user and bind the server to `127.0.0.1:8080`. [R3 v5 release](https://github.com/average-user-887/llamaxwell-35/releases/tag/r3-v5-20261126)
-
-```bash
-sha256sum -c SHA256SUMS
-tar -xzf llamaxwell-35-r3-v5-linux-x86_64-sm52-cuda12.tar.gz
-cd llamaxwell-35-r3-v5-linux-x86_64-sm52-cuda12
-./install.sh --prefix "$HOME/.local/llamaxwell-35"
-"$HOME/.local/llamaxwell-35/llamaxwell-serve.sh" --model /path/to/occamy-1.0-Q4_0-headq40b-mtp.gguf
-```
-
-See the deployment guide for runtime dependencies, Docker, kernel verification, source builds, and rollback. [Deployment guide](https://github.com/average-user-887/llamaxwell-35/blob/r3-v5-20261126/docs/DEPLOY.md)
-
-## Repository Branches
-
-- `main` carries R3 v5 source, the installer and launcher, and benchmark receipts.
-- `receipts/r3-20261125` carries original R3 benchmark, IFEval, BFCL, and QA prefill evidence.
-- `experimental/speed-cards-20261122` carries experimental C2 and C3 scheduler patches.
+This is an experimental, community-maintained fork, not an official NVIDIA or Qwen release. Model weights are not included.
