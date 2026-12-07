@@ -33,16 +33,27 @@ bash scripts/qwen4/build.sh
 LD_LIBRARY_PATH="$PWD/out-qwen4${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   ./out-qwen4/llama-server --list-devices
 sha256sum out-qwen4/llama-server out-qwen4/libggml-cuda.so
+LD_LIBRARY_PATH="$PWD/out-qwen4${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  ldd out-qwen4/llama-server out-qwen4/libggml-cuda.so
 ```
 
-If detection fails, report the first relevant error and toolchain. A successful device list confirms backend/device discovery only, not GGUF loading or kernel parity. If the binary reports a missing GLIBC, GLIBCXX, CUDA, or OpenSSL library, record that failure; do not use the stable Occamy binary as a substitute. Don't expose the server outside your own machine, alter GPU power limits, or make driver/firmware changes just for this test.
+If detection fails, report the first relevant error and toolchain. Require the actual CUDA M6000 entry in the device list: exit code 0 alone is not proof. Confirm that there are no unresolved shared libraries. A successful device list confirms backend/device discovery only, not GGUF loading or kernel parity. If the binary reports a missing GLIBC, GLIBCXX, CUDA, or OpenSSL library, record that failure; do not use the stable Occamy binary as a substitute. Don't expose the server outside your own machine, alter GPU power limits, or make driver/firmware changes just for this test.
 
 ### 2. Short baseline, then change one switch
 
-Bring a compatible Qwen4 GGUF split containing the Engram weights and every required shard; pass the first model shard to the launcher. Do not assume a separately packaged Engram can be loaded by this pinned recipe. Record the exact quant, artifact revision and every shard hash. Start with one slot and a short context. The command keeps the launcher's shared Maxwell defaults and turns off the listed experimental toggles. The intended placement is GPU transformer blocks and host-mapped Engram. For lower-VRAM cards, device detection alone is enough; partial-offload runs should be reported separately.
+Bring a compatible Qwen4 GGUF split containing the Engram weights and every required shard; pass the first model shard to the launcher. For a repeatable public **candidate**, use [Unsloth UD-Q4_K_M at `9bf1758`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/9bf175881f7277a5721b020e78d42b0983b07cb1/UD-Q4_K_M) (both files, about 35.2 GB on disk). We cannot identify this revision as byte-identical to the maintainer's earlier speed run. Keep both shards together; **do not** pass an upstream-only `--ple` argument to this pinned launcher. If you have the Hugging Face CLI:
 
 ```bash
-MODEL=/path/to/first-model-shard.gguf
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  --revision 9bf175881f7277a5721b020e78d42b0983b07cb1 \
+  --include 'UD-Q4_K_M/*.gguf' --local-dir ./weights
+sha256sum ./weights/UD-Q4_K_M/*.gguf
+```
+
+Record the exact quant, artifact revision and every shard hash. Start with one slot and a short context. The command keeps the launcher's shared Maxwell defaults and turns off the listed experimental toggles. The intended placement is GPU transformer blocks and host-mapped Engram. For lower-VRAM cards, device detection alone is enough; partial-offload runs should be reported separately.
+
+```bash
+MODEL=./weights/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 ENGRAM_CPU=1 NP=1 CTX=8192 HOST_ADDR=127.0.0.1 PORT=8080 MTP=0 FA_SPARSE=0 \
 GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=0 GGML_CUDA_OCCAMY_GDN_Q4=0 \
 GGML_CUDA_OCCAMY_MOE_HC=0 GGML_CUDA_OCCAMY_MOE_HC_Q8=0 LLAMA_QSA_TOP_K_MASK=0 \
@@ -67,4 +78,4 @@ Open a [GitHub issue](https://github.com/average-user-887/llamaxwell-35/issues/n
 
 **Title:** Qwen4-35B-A3B on Maxwell sm_52 — community test preview
 
-**Summary:** Source-build instructions, three-request loopback smoke test, and a reporting checklist for Maxwell hardware. The existing stable release is unchanged. Current performance is maintainer-reported for a 24 GB M6000; smaller cards and other environments are validation targets. No quality equivalence, all-tensor CUDA residency, or prebuilt Qwen4 artifact is claimed. If packaging binaries later, require a clean rebuild, exact source and dependency pins, executable/library SHA-256, and an independent GPU smoke receipt. Keep the release marked pre-release.
+**Summary:** Source-build instructions, three-request loopback smoke test, and a reporting checklist for Maxwell hardware. The existing stable release is unchanged. Current performance is maintainer-reported for a 24 GB M6000; smaller cards and other environments are validation targets. No quality equivalence, all-tensor CUDA residency, or prebuilt Qwen4 artifact is claimed. If packaging binaries later, require a clean rebuild, exact source and dependency pins, executable/library SHA-256, and an independent GPU smoke receipt. Keep any future Qwen4 release marked pre-release until those checks pass. The older GTX 970 result with a different model is not a Qwen4 35B fit, speed, or parity receipt.
