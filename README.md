@@ -12,7 +12,9 @@
 
 All figures below are maintainer reports on a **24 GB Quadro M6000 or M6000-class sm_52 card**. The first rows measure a matched selector change in Occamy. The Qwen4 rows use separate workloads and quantizations; don't compare them as model rankings.
 
-![M6000 benchmark panels for the R3 selector and the separate Qwen4 workloads](docs/assets/maxwell-benchmarks.svg)
+![Three separate M6000 measurements: R3 v5 warm decode gain of 1.95–2.19%; Qwen4 UD-Q4_K_M measured 32 generated tokens/s; separate Q4_0 GDN fixture measured about 11% faster decode](docs/assets/maxwell-benchmarks.svg)
+
+*The Qwen4 chart's 22.5 GiB is the R8 G1 measurement; the 22.1 GiB row below is the separate one-slot 4K R1 measurement. Plot markers for R3 show the means of two runs; GDN whiskers show observed ranges, not confidence intervals.*
 
 | Workload | Result | Scope |
 | --- | --- | --- |
@@ -46,7 +48,7 @@ See the deployment guide for runtime dependencies, Docker, kernel verification, 
 Have a GTX 980/980 Ti, Maxwell Titan X, M6000 12 GB, M5000, M40, M60, or GTX 970? The useful question is **whether the optimization still helps on your card when the tested workload fits**. Use the same binary, quant, settings, and workload for off/on runs on each card. Keep results from different models or placements separate.
 
 1. **Any compatible card:** build and check CUDA device detection. No model download needed for this.
-2. **Smaller card:** try a small GGUF that fits if you have one. Share device/load results and an off/on result only for kernels the workload actually exercises. That does not establish Qwen4 35B support.
+2. **Smaller card:** try the [optional pinned 4B smoke](docs/preview/QWEN4-MAXWELL-PREVIEW.md#4-optional-smaller-card-smoke-not-qwen4) or a known local GGUF that fits. Share device/load results and an off/on result only for kernels the workload actually exercises. That does not establish Qwen4 35B support.
 3. **24 GB M6000 or an independently eligible rig:** use the pinned Qwen4 smoke and report VRAM, host placement, prefill and decode separately. A failure is useful; do not lower context or move experts to CPU without labeling the change as another setup.
 
 [Tester guide](docs/preview/QWEN4-MAXWELL-PREVIEW.md) · [Report template](docs/preview/QWEN4-MAXWELL-REPORT.md) · [Open a testing issue](https://github.com/average-user-887/llamaxwell-35/issues/new)
@@ -75,7 +77,7 @@ On the Quadro M6000 24 GB, the v5 selector raised 16K warm decode from 108.16 / 
 
 ### Historical R3 performance and quality (Nov 25)
 
-The original R3 release reported the following figures on the Quadro M6000 24 GB. These historical workloads and quality evaluations use their original artifact and profile settings. [Original R3 release](https://github.com/average-user-887/llamaxwell-35/releases/tag/prod-r3-20261125)
+The original R3 release reported the following figures on the Quadro M6000 24 GB. These historical workloads and quality evaluations use their original artifact and profile settings. [Historical R3 source and receipts](https://github.com/average-user-887/llamaxwell-35/tree/receipts/r3-20261125)
 
 | Profile | 2K Warm (`fast2k`) | 80K Warm (`warm80k`) | 80K Unscripted (`ordinary80`) | 16K Prefill (`ub=1024`) | IFEval (541) Strict Prompt | BFCL (160) Multi-Turn |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
