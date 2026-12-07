@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 590" role="img" aria-labelledby="title description">
+<title id="title">LlamaXwell-35: measured Maxwell decode</title><desc id="description">Three separate maintainer measurements on a 24 GB M6000-class card. Occamy R3 v5 warm single-slot decode gains of 1.95 to 2.19 percent. Qwen4 UD-Q4_K_M measured 32 generated tokens per second at 22.5 GiB. Separate Q4_0 GDN fixture measured about 11 percent faster decode. Different workloads and scales; not a model comparison.</desc>
+<style>text{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;fill:#edf5fb}.tag{font-size:13px;font-weight:700;letter-spacing:1.55px;fill:#7ee0c8}.title{font-size:25px;font-weight:720}.sub{font-size:15px;fill:#b5c7d8}.label{font-size:16px;font-weight:650}.note{font-size:13px;fill:#b5c7d8}.value{font-size:23px;font-weight:720}.accent{fill:#7ee0c8}.grid{stroke:#3a4b64;stroke-width:1}.panel{fill:#16243a;stroke:#35465f}.stat{fill:#1e3048}</style>
+<rect width="760" height="590" rx="20" fill="#101b2c"/>
+<text class="tag" x="30" y="34">LLAMAXWELL-35 / BENCHMARKS</text><text class="title" x="30" y="65">Measured on 24 GB Maxwell</text><text class="sub" x="30" y="89">Different workloads and scales. Not a model-to-model comparison.</text>
+<rect class="panel" x="22" y="106" width="716" height="158" rx="12"/>
+<text class="tag" x="40" y="129">01 / STABLE R3 V5</text><text class="sub" x="40" y="152">Occamy Q4_0 · warm single-slot MTP1 decode</text>
+<path class="grid" d="M236 164V224"/><text class="note" x="228" y="241">106</text><path class="grid" d="M296 164V224"/><text class="note" x="288" y="241">107</text><path class="grid" d="M356 164V224"/><text class="note" x="348" y="241">108</text><path class="grid" d="M416 164V224"/><text class="note" x="408" y="241">109</text><path class="grid" d="M476 164V224"/><text class="note" x="468" y="241">110</text><path class="grid" d="M536 164V224"/><text class="note" x="528" y="241">111</text>
+<text class="label" x="40" y="186">16,384 prompt tokens</text><text class="label" x="40" y="216">40,000 prompt tokens</text>
+<path stroke="#7790a7" stroke-width="3" d="M364.25 181H490.76M308.30 211H448.70"/>
+<path fill="none" stroke="#c4cce9" stroke-width="2.5" d="M364.25 175l6 6-6 6-6-6zM308.30 205l6 6-6 6-6-6z"/>
+<circle class="accent" cx="490.76" cy="181" r="6"/><circle class="accent" cx="448.70" cy="211" r="6"/>
+<text class="label accent" x="556" y="186">+1.95%</text><text class="label accent" x="556" y="216">+2.17–2.19%</text><text class="note" x="40" y="246">◇ v4-matched control   ● v5</text><text class="note" x="556" y="244">generated tokens/s</text>
+<rect class="panel" x="22" y="278" width="716" height="126" rx="12"/>
+<text class="tag" x="40" y="301">02 / QWEN4-35B-A3B · SOURCE PREVIEW</text><text class="sub" x="40" y="324">R8 G1 · UD-Q4_K_M · 225 W · host-mapped Engram</text>
+<rect class="stat" x="40" y="337" width="216" height="53" rx="8"/><rect class="stat" x="267" y="337" width="216" height="53" rx="8"/><rect class="stat" x="494" y="337" width="224" height="53" rx="8"/>
+<text class="value" x="52" y="360">22.5 GiB</text><text class="note" x="52" y="379">GPU memory loaded</text><text class="value" x="279" y="360">32</text><text class="note" x="279" y="379">generated tokens/s</text><text class="value" x="506" y="360">310–316</text><text class="note" x="506" y="379">prompt tokens/s</text>
+<rect class="panel" x="22" y="418" width="716" height="150" rx="12"/>
+<text class="tag" x="40" y="441">03 / SEPARATE QWEN4 GDN SPEED FIXTURE</text><text class="sub" x="40" y="464">R8 G2/G3 · Q4_0 requant · single request · 250 W</text>
+<path class="grid" d="M236 474V532"/><text class="note" x="228" y="549">36</text><path class="grid" d="M311 474V532"/><text class="note" x="303" y="549">38</text><path class="grid" d="M386 474V532"/><text class="note" x="378" y="549">40</text><path class="grid" d="M461 474V532"/><text class="note" x="453" y="549">42</text><path class="grid" d="M536 474V532"/><text class="note" x="528" y="549">44</text>
+<text class="label" x="40" y="493">Short prompt</text><text class="label" x="40" y="523">~2,900 prompt tokens</text>
+<path fill="none" stroke="#c4cce9" stroke-width="2.5" d="M314.75 483v10m0-5h18.75m0-5v10M273.5 513v10m0-5h22.5m0-5v10"/>
+<path fill="none" stroke="#7ee0c8" stroke-width="3" d="M494.75 481v14m0-7h3.75m0-7v14M438.5 511v14m0-7h7.5m0-7v14"/>
+<text class="note" x="550" y="493">38.1–38.6 → 42.9–43.0</text><text class="note" x="550" y="523">37.0–37.6 → 41.4–41.6</text><text class="note" x="40" y="550">Reference → GDN Q4 on</text><text class="note" x="550" y="550">generated tokens/s</text>
+</svg>
