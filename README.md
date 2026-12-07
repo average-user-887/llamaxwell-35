@@ -10,7 +10,9 @@
 
 ## What we have measured
 
-All figures below are maintainer reports on a **24 GB Quadro M6000 or M6000-class sm_52 card**. The first rows measure a matched selector change in Occamy. The Qwen4 rows use separate workloads and quantizations; don't compare them as model rankings.
+**Occamy crossed 120 generated tok/s on a 24 GB Quadro M6000.** At 2K with a warm prefix, original R3 measured **120.08 tok/s with MTP1 vs 87.94 tok/s with speculation off (+36.5%)**. Its optional Q8C profile measured 121.32 tok/s, and the later v14 review build measured 122.69–122.86 tok/s. [Original R3 results](https://github.com/average-user-887/llamaxwell-35/blob/14040bb400239647bbeff2531298d519e7119de6/docs/DEPLOY.md) · [v14 review receipts](https://github.com/average-user-887/llamaxwell-35/blob/14040bb400239647bbeff2531298d519e7119de6/benches/llamaxwell-35/r3-v14/README.md)
+
+That +36.5% compares two profiles **within the fork**, not LlamaXwell against stock llama.cpp. Likewise, the +1.95–2.2% below is one v5 selector change with MTP already enabled on both sides. The Qwen4 rows use separate workloads and quantizations.
 
 ![Three separate M6000 measurements: R3 v5 warm decode gain of 1.95–2.19%; Qwen4 UD-Q4_K_M measured 32 generated tokens/s; separate Q4_0 GDN fixture measured about 11% faster decode](docs/assets/maxwell-benchmarks.svg)
 
@@ -23,7 +25,7 @@ All figures below are maintainer reports on a **24 GB Quadro M6000 or M6000-clas
 | Qwen4, **UD-Q4_K_M**, one slot, 4K context | **~32 generated tok/s; 22.1 GiB** loaded | CUDA decoder/MoE, sparse host-mapped Engram lookup |
 | Qwen4, separate **Q4_0 head-q40 requant**, short single request | **38.1–38.6 → 42.9–43.0** generated tok/s | GDN Q4 off/on; different quant, greedy outputs can differ |
 
-R3 matched all 6,336 generated token IDs per arm in the published tests. That is a parity receipt for those cases, not a general quality guarantee. Qwen4 long-prefill output has varied between identical greedy requests; MTP and fused kernels are not additive speed claims. [R3 matched receipts](https://github.com/average-user-887/llamaxwell-35/blob/r3-v5-20261126/benches/llamaxwell-35/r3-v5/README.md) · [Qwen4 source measurements](https://github.com/average-user-887/llamaxwell-35/blob/3b88f68111a2723af781302c503c8775d89175c9/docs/qwen4/RESULTS.md)
+The v5 selector test matched all 6,336 generated token IDs per arm in the published tests. That is a parity receipt for those cases, not a general quality guarantee. Qwen4 long-prefill output has varied between identical greedy requests; MTP and fused kernels are not additive speed claims. [R3 matched receipts](https://github.com/average-user-887/llamaxwell-35/blob/r3-v5-20261126/benches/llamaxwell-35/r3-v5/README.md) · [Qwen4 source measurements](https://github.com/average-user-887/llamaxwell-35/blob/3b88f68111a2723af781302c503c8775d89175c9/docs/qwen4/RESULTS.md)
 
 ### What “fits” means for Qwen4
 
