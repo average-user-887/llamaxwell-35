@@ -40,6 +40,7 @@ ARGS=(-m "$MODEL" -ngl 999 -np "$NP" -c "$CTX" -b 2048 -ub 2048 --mixed-batch-si
 [ "${HC_UP_FUSE:-0}" = 1 ] && export GGML_CUDA_OCCAMY_HC_UP_FUSE=1
 [ "${ENGRAM_HOST_GATHER:-0}" = 1 ] && export LLAMA_ENGRAM_HOST_GATHER=1
 [ "${TOP_K_MASK:-0}" = 1 ] && export LLAMA_QSA_TOP_K_MASK=1
+[ "${MTP_SHARE_TARGET_HEAD:-0}" = 1 ] && export LLAMA_MTP_SHARE_TARGET_HEAD=1
 if [ "${MAXWELL_GRAPHS:-0}" = 1 ]; then
   if [ "$NP" -le 1 ]; then
     export GGML_CUDA_MAXWELL_GRAPHS=1

@@ -7,6 +7,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <cinttypes>
+#include <stdexcept>
+
+// opt-in: reuse target model's tok_embd and output head on sidecar MTP/DFlash2 models
+static bool qwen4exp_share_target_head() {
+    const char * e = getenv("LLAMA_MTP_SHARE_TARGET_HEAD");
+    return e && std::atoi(e) != 0;
+}
 
 static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     const int64_t hc = x->ne[1];
@@ -191,16 +198,14 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
-    const bool share_target_head = [] {
-        const char * e = getenv("LLAMA_MTP_SHARE_TARGET_HEAD");
-        return !e || atoi(e) != 0;
-    }();
+    const bool share_target_head = qwen4exp_share_target_head();
     const bool skip_head = share_target_head && (trunk_flags & TENSOR_NOT_REQUIRED);
     if (skip_head) {
         const int skip = TENSOR_NOT_REQUIRED | TENSOR_SKIP;
         create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, skip);
     } else {
-        tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+        // non-headless sidecars load their own head unless opt-in sharing is enabled; headless sidecars omit both cleanly
+        tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, trunk_flags);
     }
 
     // there is no output_norm: the final hyper-connection mixer carries it
@@ -214,8 +219,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, skip);
     } else {
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-        if (output == NULL) {
-            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+        if (output == NULL && tok_embd != nullptr) {
+            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED | trunk_flags);
         }
     }
 
@@ -632,24 +637,41 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     ggml_set_input(inp->h);
     ggml_set_name(inp->h, "mtp_h_input");
 
-    const bool share_target_head = [] {
-        const char * e = getenv("LLAMA_MTP_SHARE_TARGET_HEAD");
-        return !e || atoi(e) != 0;
-    }();
+    const bool share_target_head = qwen4exp_share_target_head();
+    const bool headless = model.tok_embd == nullptr || model.output == nullptr;
     const llama_model * model_head = &model;
-    if ((model.tok_embd == nullptr || model.output == nullptr || (share_target_head && cparams.ctx_other != nullptr)) &&
-            cparams.ctx_other != nullptr) {
-        const auto * model_other = llama_get_model(cparams.ctx_other);
-        if (model_other && model_other->vocab.n_tokens() == model.vocab.n_tokens() &&
-                model_other->hparams.n_embd == model.hparams.n_embd &&
-                model_other->tok_embd != nullptr && model_other->output != nullptr) {
-            model_head = model_other;
+    if (headless || (share_target_head && cparams.ctx_other != nullptr)) {
+        if (cparams.ctx_other == nullptr) {
+            throw std::runtime_error("qwen4exp MTP headless model requires compatible target context (ctx_other)");
         }
+        const auto * model_other = llama_get_model(cparams.ctx_other);
+        if (!model_other ||
+                model_other->arch != model.arch ||
+                model_other->vocab.n_tokens() != model.vocab.n_tokens() ||
+                model_other->hparams.n_embd != model.hparams.n_embd ||
+                model_other->hparams.dsv4_hc_mult != model.hparams.dsv4_hc_mult ||
+                model_other->tok_embd == nullptr ||
+                model_other->output == nullptr) {
+            throw std::runtime_error(format(
+                    "qwen4exp MTP target-head sharing incompatible: target(arch=%d, n_vocab=%d, n_embd=%" PRId64 ", hc=%u) "
+                    "vs draft(arch=%d, n_vocab=%d, n_embd=%" PRId64 ", hc=%u)",
+                    model_other ? (int) model_other->arch : -1,
+                    model_other ? (int) model_other->vocab.n_tokens() : -1,
+                    model_other ? (int64_t) model_other->hparams.n_embd : -1,
+                    model_other ? model_other->hparams.dsv4_hc_mult : 0u,
+                    (int) model.arch,
+                    (int) model.vocab.n_tokens(),
+                    (int64_t) model.hparams.n_embd,
+                    model.hparams.dsv4_hc_mult));
+        }
+        model_head = model_other;
     }
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        GGML_ASSERT(model_head->tok_embd != nullptr && "qwen4exp MTP requires tok_embd");
+        if (model_head->tok_embd == nullptr) {
+            throw std::runtime_error("qwen4exp MTP requires tok_embd");
+        }
         tok_embd = ggml_get_rows(ctx0, model_head->tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;
@@ -710,7 +732,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    GGML_ASSERT(model_head->output != nullptr && "qwen4exp MTP requires output");
+    if (model_head->output == nullptr) {
+        throw std::runtime_error("qwen4exp MTP requires output");
+    }
     cur = build_lora_mm(model_head->output, cur, model_head->output_s);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
