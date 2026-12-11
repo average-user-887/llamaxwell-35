@@ -130,6 +130,18 @@ LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uin
 
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
+enum llama_layer_input : uint8_t {
+    LLAMA_LAYER_INPUT_NONE,
+    LLAMA_LAYER_INPUT_DEFAULT,
+    LLAMA_LAYER_INPUT_ATTN_MIX,
+};
+
+// Fallback for DFlash2 checkpoints that predate declared capture sources.
+LLAMA_API llama_layer_input llama_model_dflash2_default_layer_input(const llama_model * target);
+
+// Enable the chosen source at each target layer requested by the draft.
+LLAMA_API void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft, llama_layer_input source);
+
 //
 // model/context data extraction
 //
