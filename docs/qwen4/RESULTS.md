@@ -131,3 +131,32 @@ Notes: the early certification attempts at 250 W were stopped by the 80 C therma
 | np2 per-sequence tg | +12.1% at 2.9k (28.2 -> 31.5), +11.3% at 32k (23.3 -> 25.9) |
 | KL on vs off (2 sequences) | mean 1.2e-2, floor 0 |
 | FP64 qkv GEMV, 2 / 3 / 4 sequences | fused 0.6-6.1e-6 vs stock 2.7e-3 to 2.65e-2 |
+
+## R11 2026-12-11 Maxwell Performance & Speculative Pack (RC1)
+
+Stacked config (`BEST_ENV` = `ENVF + GGML_CUDA_OCCAMY_HC_UP_FUSE=1 + LLAMA_ENGRAM_HOST_GATHER=1 + LLAMA_QSA_TOP_K_MASK=1`, plus `GGML_CUDA_MAXWELL_GRAPHS=1` for single-slot `-np 1`):
+
+- **CUDA / graph optimizations:**
+  - `GGML_CUDA_OCCAMY_HC_UP_FUSE=1`: hybrid zero-smem `nt==1` kernel (`44.19 t/s` `off`, +9.95% over `45efaf9` `40.19 t/s`) + coalesced `uint32_t` staged `2<=nt<=8` verify kernel (lifted `MTP-K3` `avg4` from `45.74` -> `49.36 t/s`).
+  - `SIGMOID -> SCALE -> DSV4_HC_POST` fusion in `dsv4-hc.cu` (unconditional match).
+  - `LLAMA_ENGRAM_HOST_GATHER=1` host dequant of SSD/CPU PLE rows (eliminates CPU `GET_ROWS` split sync).
+  - MTP 1207 fixes (`nextn.hnorm` 1D reshape per PR #33778, `eh_proj` fused 2D matmul per PR #33702) + `LLAMA_MTP_SHARE_TARGET_HEAD` (`-273 MiB` Q4_0 / `-515 MiB` Q8_0 VRAM).
+  - DFlash2 support via `LLAMA_LAYER_INPUT_ATTN_MIX` checkpoint fallback port (PR #33695).
+  - `occamy-gdn.cu` `ggml_cuda_occamy_gdn_split2` capture guard prevents `-np >= 2` crash if `GGML_CUDA_MAXWELL_GRAPHS=1` is active.
+
+| Arm (`libs-perf` RC1, `-c 8192`) | Loaded VRAM | `en_short` / `pl_short` / `code_py` / `ctx_2k` (t/s) | **`avg4`** | vs `45efaf9 off` |
+|---|---:|---|---:|---:|
+| `base-off` (`45efaf9`) | 19,725 MiB | 41.33 / 41.13 / 41.42 / 36.87 | **40.19** | baseline |
+| `final-off` (`BEST_ENV`) | 19,965 MiB | 44.87 / 44.71 / 45.13 / 42.06 | **44.19** | **+9.95%** |
+| `final-mtp1207-q4-k1` | 21,532 MiB | 48.43 / 43.75 / 55.34 / 44.85 | **48.09** | **+19.7%** |
+| `final-mtp1207-q4-k2` | 21,595 MiB | 43.87 / 42.57 / 61.55 / 48.41 | **49.10** | **+22.2%** |
+| `final-mtp1207-q4-k3` | 21,658 MiB | 44.48 / 36.58 / **71.66** (96.5% acc) / 43.25 | **48.99** | **+21.9%** |
+| `final-mtp1207-q8-k2` | **21,987 MiB** | **46.89** / **42.61** / 61.44 / **51.01** | **50.49** | **+25.6%** |
+| `final-mtp1207-q8-k3` | 22,050 MiB | 45.14 / 35.57 / 71.40 / 42.53 | **48.66** | **+21.1%** |
+| `final-dflash2-k3` | 22,441 MiB | 41.12 / 29.81 / **71.49** (93.9% acc) / 38.21 | **45.16** | +12.4% |
+
+- **32k context (`-c 32768`, 31,528 prompt tokens):** `base-ctx32k-off` `26.24 t/s` -> `final-ctx32k-off` **`27.34 t/s`** (+4.2%, 21,381 MiB) -> `final-ctx32k-mtp-k2` **`29.27 t/s`** (+11.5%, 23,175 MiB loaded).
+- **Multi-slot `-np 2` (`MAXWELL_GRAPHS` off):** `53.51 t/s` aggregate decode (34.28 + 34.27 t/s per slot, 19,868 MiB).
+- **Quality & KLD (`kld/fixture.txt`, `-c 512 -b 512`):** `noenv` (incl. `SIGMOID->SCALE->DSV4_HC_POST`), `TOP_K_MASK`, `ENGRAM_HOST_GATHER`, `MAXWELL_GRAPHS` match `45efaf9` at `Mean KLD = -0.000000`, `Same top p = 100.000%`. Adding `HC_UP_FUSE=1` improves PPL (`3.0989 -> 3.0670`) and reduces KLD vs CPU-ref by 18% (`0.0673 -> 0.0551`, `Same top p = 95.686%` vs `93.725%`) by dropping `Q8_1` activation requantization. Direct `ub=4` vs `ub=1` measures `Same top p = 98.039%`. `GGML_CUDA_OCCAMY_MOE_HC=1` remains off (+4.21% FP32 / +5.68% Q8 PPL regression vs CPU-ref).
+- **Qwen3.6-35B-A3B non-regression:** `88.99 -> 88.87 t/s` (-0.13%), 4/4 exact greedy parity against `45efaf9`.
+- **Bandwidth efficiency (317.4 GB/s M6000):** `139.2 tok/s per TB/s` (`off`), `159.1` (`mtp1207-q8-k2`), `225.8` (code peak), matching/exceeding modern RTX 4090 / 5090 / Apple M4-M5 Max bandwidth efficiency.

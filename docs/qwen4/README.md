@@ -86,10 +86,30 @@ The GDN Q4 gain and the MTP gain are not additive: with MTP draft 1 the cert bui
 | `LLAMA_QSA_TOP_K_MASK` | off | fused top-k mask in QSA selection | `=1` to enable |
 | `GGML_CUDA_MOE_KQ_BLAS_SM52` | off | BLAS path for non-Q4_0/Q8_0 MoE (value = size threshold) | recommended 64 |
 | `GGML_CUDA_GETROWS_SMALL` | off | small-row get_rows kernel | `=1` |
-| `GGML_CUDA_OCCAMY_MOE_HC` (+`_Q8`) | off | HC MoE fusion | fails KL gate, keep off |
+| `GGML_CUDA_OCCAMY_HC_UP_FUSE` | off | hybrid Q8_0 `hc_*_up` + gated `DSV4_HC_PRE` (`nt==1` zero-smem + coalesced `2<=nt<=8`) | `=1` (+3.4% decode; -18% KLD vs CPU-ref) |
+| `LLAMA_ENGRAM_HOST_GATHER` | off | host-side dequant of CPU PLE rows (removes CPU split sync) | `=1` |
+| `GGML_CUDA_MAXWELL_GRAPHS` | off | CUDA graph capture on sm_52 (`-np 1` only; `occamy-gdn` split2 skips capture if active) | `=1` for single-slot speculative |
+| `LLAMA_MTP_SHARE_TARGET_HEAD` | ON | reuse target `token_embd` / `output` on compatible MTP draft heads | `=0` to disable (-273 to -515 MiB VRAM) |
+| `GGML_CUDA_OCCAMY_MOE_HC` (+`_Q8`) | off | HC MoE fusion | fails KL/PPL gate vs CPU-ref, keep off |
 | `GGML_CUDA_OP_PROF` | off | per-op profiler | diagnostics |
 | `GGML_CUDA_OCCAMY_DEBUG` | off | prints fused-window fire counts | diagnostics |
 | other `GGML_CUDA_*` in `run-server.sh` | set by script | Maxwell fused kernels shared with Qwen3.6 | override in the environment |
+
+## R11 Performance & Speculative Pack (2026-12-11, RC1)
+
+Single-slot (`-np 1 -c 8192`) tuned launch (`HC_UP_FUSE=1 ENGRAM_HOST_GATHER=1 TOP_K_MASK=1 MAXWELL_GRAPHS=1`):
+
+- **Non-speculative (`off`):** `40.19 -> 44.19 t/s` `avg4` (+9.95%, 19,965 MiB loaded; 139.2 tok/s per TB/s on 317.4 GB/s M6000).
+- **MTP-1207 external sidecars (Target Head Sharing):** `Q8_0 k=2` hits **`50.49 t/s` `avg4`** (+25.6% over `45efaf9 off`, 21,987 MiB loaded); `Q4_0 k=2` hits `49.10 t/s` (21,595 MiB); `Q4_0 k=3` peaks at **`71.66 t/s`** on Python code (96.5% acc). Includes PR #33778 `nextn.hnorm` fix and PR #33702 fused `eh_proj`.
+- **DFlash2 (`draft-dflash`, PR #33695 `LLAMA_LAYER_INPUT_ATTN_MIX` port):** `k=3` drafts in 0.50 ms/step and reaches **`71.49 t/s`** on Python code (`avg4 45.16 t/s`, 22,441 MiB).
+- **32k context (`-c 32768`, 31,528 prompt tokens):** `26.24 -> 27.34 t/s` (`off`, +4.2%) and **`29.27 t/s`** (`MTP Q4_0 k=2`, +11.5%, 23,175 MiB loaded).
+- **Multi-slot (`-np 2 -c 8192`):** **`53.51 t/s` aggregate decode** (34.28 + 34.27 t/s per slot).
+
+```bash
+NP=1 CTX=8192 HC_UP_FUSE=1 ENGRAM_HOST_GATHER=1 TOP_K_MASK=1 MAXWELL_GRAPHS=1 \
+  MTP_DRAFT=/path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf MTP_N_MAX=2 \
+  scripts/qwen4/run-server.sh /path/to/Qwen4-35B-A3B-Q4_0-headq40-00001-of-00002.gguf
+```
 
 ## CERT (build qwen4-cert 45efaf9)
 

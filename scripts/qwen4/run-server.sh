@@ -4,8 +4,14 @@
 # Defaults are the certified config (docs/qwen4/README.md): 2 slots, 96k per slot, K cache q8_0, GDN Q4 on.
 # Env: BIN (dir with llama-server + libs, default ./out-qwen4)  PORT (8080)  NP (2)  CTX (196608 total, = 96k per slot at NP=2)
 #      KV_K (q8_0) / KV_V (f16) cache types; f16 K at 96k per slot and q8_0 K at 128k per slot do not fit in 24 GB
-#      MTP=1 enables the MTP draft head (draft-n-max 1; optional, single-request use only)
+#      MTP=1 enables the built-in MTP draft head (--spec-draft-n-max ${MTP_N_MAX:-1}; single-request use only)
+#      MTP_DRAFT=/path/to/mtp.gguf enables an external MTP sidecar (default --spec-draft-n-max ${MTP_N_MAX:-2}; Q8_0 k=2 best balanced, Q4_0 k=3 peak code)
+#      DFLASH_DRAFT=/path/to/dflash.gguf enables DFlash2 draft decoding (default --spec-draft-n-max ${DFLASH_N_MAX:-3})
 #      FA_SPARSE=1 sets GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=1 (optional prefill speed-up, +15% at 32k; default off)
+#      HC_UP_FUSE=1 sets GGML_CUDA_OCCAMY_HC_UP_FUSE=1 (hybrid Q8_0 hc_*_up fusion, +3.4% decode & 18% lower KLD vs CPU-ref)
+#      ENGRAM_HOST_GATHER=1 sets LLAMA_ENGRAM_HOST_GATHER=1 (host dequant of PLE rows, removes CPU split sync)
+#      TOP_K_MASK=1 sets LLAMA_QSA_TOP_K_MASK=1 (fused QSA top-k mask)
+#      MAXWELL_GRAPHS=1 sets GGML_CUDA_MAXWELL_GRAPHS=1 (single-slot NP=1 only; skipped with warning if NP>1)
 #      GDN Q4 is on by default in this build; export GGML_CUDA_OCCAMY_GDN_Q4=0 to opt out
 #      ENGRAM_CPU=1 (default) keeps per_layer_token_embd on the CPU (mmap)  CUDA_VISIBLE_DEVICES as usual
 #      HOST_ADDR (localhost) listen address
@@ -31,5 +37,21 @@ ARGS=(-m "$MODEL" -ngl 999 -np "$NP" -c "$CTX" -b 2048 -ub 2048 --mixed-batch-si
       -fa on -ctk "$KV_K" -ctv "$KV_V" --host "$HOST_ADDR" --port "$PORT" --jinja --metrics)
 [ "${ENGRAM_CPU:-1}" = 1 ] && ARGS+=(-ot per_layer_token_embd=CPU)
 [ "${FA_SPARSE:-0}" = 1 ] && export GGML_CUDA_FA_MAXWELL_GEMM_SPARSE=1
-[ "${MTP:-0}" = 1 ] && ARGS+=(--spec-type draft-mtp --spec-draft-n-max 1)
+[ "${HC_UP_FUSE:-0}" = 1 ] && export GGML_CUDA_OCCAMY_HC_UP_FUSE=1
+[ "${ENGRAM_HOST_GATHER:-0}" = 1 ] && export LLAMA_ENGRAM_HOST_GATHER=1
+[ "${TOP_K_MASK:-0}" = 1 ] && export LLAMA_QSA_TOP_K_MASK=1
+if [ "${MAXWELL_GRAPHS:-0}" = 1 ]; then
+  if [ "$NP" -le 1 ]; then
+    export GGML_CUDA_MAXWELL_GRAPHS=1
+  else
+    echo "warn: MAXWELL_GRAPHS=1 is single-slot (NP=1) only; skipping for NP=$NP" >&2
+  fi
+fi
+if [ -n "${DFLASH_DRAFT:-}" ]; then
+  ARGS+=(-md "$DFLASH_DRAFT" -ngld 999 -ctkd "$KV_K" -ctvd "$KV_V" --spec-type draft-dflash --spec-draft-p-min 0 --spec-draft-n-max "${DFLASH_N_MAX:-3}")
+elif [ -n "${MTP_DRAFT:-}" ]; then
+  ARGS+=(-md "$MTP_DRAFT" -ngld 999 -ctkd "$KV_K" -ctvd "$KV_V" --spec-type draft-mtp --spec-draft-n-max "${MTP_N_MAX:-2}")
+elif [ "${MTP:-0}" = 1 ]; then
+  ARGS+=(--spec-type draft-mtp --spec-draft-n-max "${MTP_N_MAX:-1}")
+fi
 exec "$BIN/llama-server" "${ARGS[@]}" "$@"
