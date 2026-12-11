@@ -3550,6 +3550,14 @@ const int32_t * llama_model_target_layer_ids(const struct llama_model * model) {
     return v.empty() ? nullptr : v.data();
 }
 
+llama_layer_input llama_model_dflash2_default_layer_input(const llama_model * target) {
+    // The original RadixArk Qwen4-35B-A3B checkpoint was trained on the input to attention.
+    if (target->arch == LLM_ARCH_QWEN4EXP && target->type == LLM_TYPE_35B_A3B) {
+        return LLAMA_LAYER_INPUT_ATTN_MIX;
+    }
+    return LLAMA_LAYER_INPUT_DEFAULT;
+}
+
 uint32_t llama_model_target_layer_ids_n(const struct llama_model * model) {
     return (uint32_t) model->target_layer_ids.size();
 }

@@ -1243,6 +1243,8 @@ bool ggml_cuda_occamy_gdn_split2(ggml_backend_cuda_context & ctx, const ggml_cud
     if (dc < 0 || ds < 0 || dc % CONV_N || ds % SSM_N || dc / CONV_N != ds / SSM_N) { return false; }
     const int64_t head = dc / CONV_N;
     cudaStream_t st = ctx.stream();
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) { return false; }
     // s_copy is a graph input uploaded before compute and shared by every GDN layer: read it once per graph
     static uint64_t gen = 0; static const void * ptr = nullptr; static int nsv = 0; static int32_t sv[QMAXS] = { 0, 0 };
     if (gen != g_graph_gen || ptr != m.s_copy->data || nsv != ns) {
