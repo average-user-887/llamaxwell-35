@@ -21,29 +21,39 @@ bool ggml_cuda_occamy_hcup_supported(const ggml_tensor * mm, const ggml_tensor *
         x->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32) {
         return false;
     }
-    const int64_t K = w->ne[0];
-    if (K % QK8_0 != 0 || K > 1024 || lo->ne[0] != K || lo->ne[1] != 1 || lo->ne[2] != 1 || lo->ne[3] != 1 ||
-        lo->nb[0] != sizeof(float) || w->ne[2] != 1 || w->ne[3] != 1 || mm->ne[1] != 1) {
+    const int64_t K  = w->ne[0];
+    const int64_t nt = lo->ne[1];
+    if (K % QK8_0 != 0 || K > 1024 || nt < 1 || nt > 8 ||
+        lo->ne[0] != K || lo->ne[2] != 1 || lo->ne[3] != 1 || !ggml_is_contiguous(lo) ||
+        w->ne[2] != 1 || w->ne[3] != 1 || mm->ne[1] != nt || mm->ne[2] != 1 || mm->ne[3] != 1) {
         return false;
     }
-    // gate must be a contiguous [n_embd, hc, 1] view of mm
+    // gate must be a contiguous [n_embd, hc, nt] view of mm
     const int64_t n_embd = x->ne[0], hc = x->ne[1];
-    if (x->ne[2] != 1 || g->ne[0] != n_embd || g->ne[1] != hc || g->ne[2] != 1 || !ggml_is_contiguous(g) ||
+    if (x->ne[2] != nt || x->ne[3] != 1 ||
+        g->ne[0] != n_embd || g->ne[1] != hc || g->ne[2] != nt || g->ne[3] != 1 || !ggml_is_contiguous(g) ||
         !ggml_is_contiguous(mm) || mm->ne[0] != n_embd*hc || w->ne[1] != n_embd*hc) {
+        return false;
+    }
+    if (lo->data == pre->data) {
         return false;
     }
     return true;
 }
 
-// one warp per output column j; each lane covers 8 consecutive K elements per 256-wide K chunk
-template <int hc_max>
+// one warp per output column j; loads each Q8_0 weight row once across all nt tokens
+template <int hc_max, int nt_cap>
 static __global__ void occamy_hcup_pre_kernel(
         const char * __restrict__ w, const float * __restrict__ lo, const float * __restrict__ x,
-        float * __restrict__ dst, const int K, const int n_embd, const int hc, const size_t w_nb1,
-        const int64_t sx0, const int64_t sx1, const int64_t sd0, const float scale) {
+        float * __restrict__ dst, const int K, const int nt, const int n_embd, const int hc,
+        const size_t w_nb1, const int64_t slo1,
+        const int64_t sx0, const int64_t sx1, const int64_t sx2,
+        const int64_t sd0, const int64_t sd1, const float scale) {
     extern __shared__ float s_lo[];
-    for (int k = threadIdx.x; k < K; k += blockDim.x) {
-        s_lo[k] = lo[k];
+    for (int t = 0; t < nt; ++t) {
+        for (int k = threadIdx.x; k < K; k += blockDim.x) {
+            s_lo[t * K + k] = lo[t * slo1 + k];
+        }
     }
     __syncthreads();
 
@@ -53,31 +63,63 @@ static __global__ void occamy_hcup_pre_kernel(
         return;
     }
 
-    float sum = 0.0f;
+    float sum[nt_cap];
+#pragma unroll
+    for (int t = 0; t < nt_cap; ++t) {
+        sum[t] = 0.0f;
+    }
+
 #pragma unroll
     for (int c = 0; c < hc_max; ++c) {
         if (c >= hc) {
             break;
         }
         const block_q8_0 * row = (const block_q8_0 *) (w + (size_t) (c*n_embd + j) * w_nb1);
-        float acc = 0.0f;
+        float acc[nt_cap];
+#pragma unroll
+        for (int t = 0; t < nt_cap; ++t) {
+            acc[t] = 0.0f;
+        }
         for (int k0 = lane*8; k0 < K; k0 += WARP_SIZE*8) {
             const block_q8_0 * b = row + k0 / QK8_0;
             const float d = __half2float(b->d);
             const int   o = k0 % QK8_0;
-            float part = 0.0f;
+            float qf[8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                part += (float) b->qs[o + e] * s_lo[k0 + e];
+                qf[e] = (float) b->qs[o + e];
             }
-            acc += d * part;
+#pragma unroll
+            for (int t = 0; t < nt_cap; ++t) {
+                if (t >= nt) {
+                    break;
+                }
+                float part = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    part = fmaf(qf[e], s_lo[t * K + k0 + e], part);
+                }
+                acc[t] = fmaf(d, part, acc[t]);
+            }
         }
-        acc = warp_reduce_sum(acc);
-        const float sg = 1.0f / (1.0f + expf(-acc));
-        sum += x[j*sx0 + c*sx1] * sg;
+#pragma unroll
+        for (int t = 0; t < nt_cap; ++t) {
+            if (t >= nt) {
+                break;
+            }
+            const float a = warp_reduce_sum(acc[t]);
+            const float sg = 1.0f / (1.0f + expf(-a));
+            sum[t] += x[j*sx0 + c*sx1 + t*sx2] * sg;
+        }
     }
     if (lane == 0) {
-        dst[j*sd0] = sum * scale;
+#pragma unroll
+        for (int t = 0; t < nt_cap; ++t) {
+            if (t >= nt) {
+                break;
+            }
+            dst[j*sd0 + t*sd1] = sum[t] * scale;
+        }
     }
 }
 
@@ -87,6 +129,7 @@ void ggml_cuda_occamy_hcup(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const ggml_tensor * x  = pre->src[0];
 
     const int   K      = (int) w->ne[0];
+    const int   nt     = (int) lo->ne[1];
     const int   n_embd = (int) x->ne[0];
     const int   hc     = (int) x->ne[1];
     const float scale  = ggml_get_op_params_f32(pre, 0);
@@ -94,13 +137,25 @@ void ggml_cuda_occamy_hcup(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const int warps = 8;
     const dim3 block(warps*WARP_SIZE, 1, 1);
     const dim3 grid((n_embd + warps - 1) / warps, 1, 1);
-    const size_t smem = (size_t) K * sizeof(float);
+    const size_t smem = (size_t) nt * (size_t) K * sizeof(float);
 
-    auto kernel = hc <= 4 ? occamy_hcup_pre_kernel<4> : occamy_hcup_pre_kernel<16>;
     GGML_ASSERT(hc <= 16);
-    kernel<<<grid, block, smem, ctx.stream()>>>(
-            (const char *) w->data, (const float *) lo->data, (const float *) x->data, (float *) pre->data,
-            K, n_embd, hc, w->nb[1],
-            x->nb[0] / sizeof(float), x->nb[1] / sizeof(float), pre->nb[0] / sizeof(float), scale);
+    GGML_ASSERT(nt >= 1 && nt <= 8);
+    auto launch = [&](auto fn) {
+        fn<<<grid, block, smem, ctx.stream()>>>(
+                (const char *) w->data, (const float *) lo->data, (const float *) x->data, (float *) pre->data,
+                K, nt, n_embd, hc, w->nb[1], lo->nb[1] / sizeof(float),
+                x->nb[0] / sizeof(float), x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+                pre->nb[0] / sizeof(float), pre->nb[1] / sizeof(float), scale);
+    };
+    if (hc <= 4) {
+        if      (nt == 1) { launch(occamy_hcup_pre_kernel<4, 1>); }
+        else if (nt == 2) { launch(occamy_hcup_pre_kernel<4, 2>); }
+        else if (nt <= 4) { launch(occamy_hcup_pre_kernel<4, 4>); }
+        else              { launch(occamy_hcup_pre_kernel<4, 8>); }
+    } else {
+        if      (nt == 1) { launch(occamy_hcup_pre_kernel<16, 1>); }
+        else              { launch(occamy_hcup_pre_kernel<16, 8>); }
+    }
     CUDA_CHECK(cudaGetLastError());
 }

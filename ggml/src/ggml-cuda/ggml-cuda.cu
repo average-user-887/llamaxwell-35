@@ -4167,6 +4167,27 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // SIGMOID -> SCALE -> DSV4_HC_POST: fuse 2*sigmoid(inject) into dsv4_hc_post
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+            i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+            cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST) {
+        ggml_tensor * sc   = cgraph->nodes[i + 1];
+        ggml_tensor * post = cgraph->nodes[i + 2];
+        float scale_s = 1.0f, scale_b = 0.0f;
+        memcpy(&scale_s, (const float *) sc->op_params + 0, sizeof(float));
+        memcpy(&scale_b, (const float *) sc->op_params + 1, sizeof(float));
+        const ggml_op hc_ops[3] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+        const int out_node = i + 2;
+        if (sc->src[0] == node && scale_b == 0.0f && post->src[2] == sc &&
+                node->src[0]->type == GGML_TYPE_F32 &&
+                ggml_can_fuse_subgraph(cgraph, i, 3, hc_ops, &out_node, 1) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out_node, 1)) {
+            ggml_cuda_op_dsv4_hc_post(*cuda_ctx, post, node->src[0], scale_s);
+            return 2;
+        }
+    }
+
     //topk-moe
     if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
             cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
