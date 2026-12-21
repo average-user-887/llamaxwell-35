@@ -1070,6 +1070,26 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, sample_from_anchor=%s\n", __func__,
                 block_size, mask_token_id, target_layer_ids_n, sample_from_anchor ? "true" : "false");
 
+        {
+            char feature_source[32] = {};
+            const bool declared = llama_model_meta_val_str(model_dft, "dflash.target.feature_source",
+                    feature_source, sizeof(feature_source)) >= 0;
+            auto source = LLAMA_LAYER_INPUT_DEFAULT;
+            if (declared) {
+                if (std::strcmp(feature_source, "attn_mix") == 0) {
+                    source = LLAMA_LAYER_INPUT_ATTN_MIX;
+                } else if (std::strcmp(feature_source, "mean") != 0) {
+                    throw std::runtime_error(std::string("unsupported dflash.target.feature_source: ") + feature_source);
+                }
+            } else if (is_dflash2) {
+                source = llama_model_dflash2_default_layer_input(llama_get_model(ctx_tgt));
+            }
+            llama_set_dflash_layer_inputs(ctx_tgt, model_dft, source);
+            const char * fallback_name = source == LLAMA_LAYER_INPUT_ATTN_MIX ? "attn_mix" : "default";
+            LOG_INF("%s: DFlash target layer input = %s (%s)\n", __func__, declared ? feature_source : fallback_name,
+                    declared ? "draft GGUF" : "checkpoint fallback");
+        }
+
         // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
         // block_size-1 draft tokens, anchor-first DSpark yields a full block_size draft tokens
         const int32_t n_draft_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
@@ -1110,11 +1130,6 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 backend_chains[seq_id] = chain;
             }
-        }
-
-        // turn on extraction of the target layers' input embeddings
-        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
@@ -1436,6 +1451,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_embd = llama_model_n_embd_out(llama_get_model(ctx_dft));
         GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
+        if (!common_speculative_are_compatible(llama_get_model(ctx_tgt), llama_get_model(ctx_dft))) {
+            SPC_ERR("%s", "the target and MTP draft vocabs are not compatible\n");
+            throw std::runtime_error("MTP draft model vocab must match target model");
+        }
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
 
         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
@@ -1478,7 +1497,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
 
-        is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+        {
+            char arch[64] = {};
+            const bool is_gemma4_asst =
+                llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch)) >= 0 &&
+                std::strcmp(arch, "gemma4_assistant") == 0;
+            is_mem_shared = is_gemma4_asst && llama_get_ctx_other(ctx_dft) == ctx_tgt;
+        }
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         if (chain_heads) {

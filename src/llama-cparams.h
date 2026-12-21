@@ -1,6 +1,6 @@
 #pragma once
 
-#include "llama.h"
+#include "llama-ext.h"
 
 #include <cstdint>
 #include <vector>
@@ -58,7 +58,7 @@ struct llama_cparams {
 
     size_t moe_cache_size;
 
-    std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    std::vector<llama_layer_input> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

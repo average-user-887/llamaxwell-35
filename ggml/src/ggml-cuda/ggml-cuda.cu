@@ -4,6 +4,7 @@
 
 #include "ggml-cuda/occamy-fused.cuh"
 #include "ggml-cuda/occamy-gdn.cuh"
+#include "ggml-cuda/occamy-hcup.cuh"
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -4166,6 +4167,27 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // SIGMOID -> SCALE -> DSV4_HC_POST: fuse 2*sigmoid(inject) into dsv4_hc_post
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+            i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+            cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST) {
+        ggml_tensor * sc   = cgraph->nodes[i + 1];
+        ggml_tensor * post = cgraph->nodes[i + 2];
+        float scale_s = 1.0f, scale_b = 0.0f;
+        memcpy(&scale_s, (const float *) sc->op_params + 0, sizeof(float));
+        memcpy(&scale_b, (const float *) sc->op_params + 1, sizeof(float));
+        const ggml_op hc_ops[3] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+        const int out_node = i + 2;
+        if (sc->src[0] == node && scale_b == 0.0f && post->src[2] == sc &&
+                node->src[0]->type == GGML_TYPE_F32 &&
+                ggml_can_fuse_subgraph(cgraph, i, 3, hc_ops, &out_node, 1) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out_node, 1)) {
+            ggml_cuda_op_dsv4_hc_post(*cuda_ctx, post, node->src[0], scale_s);
+            return 2;
+        }
+    }
+
     //topk-moe
     if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
             cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
@@ -5219,10 +5241,36 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_tensor * sf2_grp[3] = {nullptr, nullptr, nullptr};
             int           sf2_last = -1;
             const bool op_prof = ggml_cuda_op_prof::on() && !use_cuda_graph && stream_ctx.concurrent_events.empty();
+            const bool hcup_on = ggml_cuda_occamy_hcup_enabled() && stream_ctx.concurrent_events.empty();
             if (op_prof) { g_ggml_cuda_op_prof.begin(); }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
                 if (op_prof) { g_ggml_cuda_op_prof.mark(cuda_ctx->stream(), node); }
+                // GGML_CUDA_OCCAMY_HC_UP_FUSE=1: MUL_MAT(Q8_0 hc_*_up, F32 lo) -> [reshape] -> DSV4_HC_PRE(gated) at batch 1
+                if (hcup_on && sf1_last < 0 && sf2_last < 0 && node->op == GGML_OP_MUL_MAT &&
+                    !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, i) == 1) {
+                    int jp = -1;
+                    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 4; ++j) {
+                        ggml_tensor * nj = cgraph->nodes[j];
+                        if (nj->op == GGML_OP_DSV4_HC_PRE) {
+                            const ggml_tensor * g = nj->src[1];
+                            if (g && (g == node || (g->view_src == node && !(g->flags & GGML_TENSOR_FLAG_OUTPUT)))) {
+                                jp = j;
+                            }
+                            break;
+                        }
+                        if (nj->op != GGML_OP_RESHAPE && nj->op != GGML_OP_VIEW && nj->op != GGML_OP_NONE) {
+                            break;
+                        }
+                    }
+                    if (jp > 0 && ggml_cuda_occamy_hcup_supported(node, cgraph->nodes[jp])) {
+                        ggml_cuda_occamy_hcup(*cuda_ctx, node, cgraph->nodes[jp]);
+                        cuda_ctx->q8r_invalidate_if_overlaps(node);
+                        cuda_ctx->q8r_invalidate_if_overlaps(cgraph->nodes[jp]);
+                        i = jp;
+                        continue;
+                    }
+                }
                 if (is_concurrent_event_active) {
                     GGML_ASSERT(concurrent_event);
 
